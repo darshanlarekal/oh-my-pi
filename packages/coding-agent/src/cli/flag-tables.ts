@@ -166,7 +166,7 @@ function oneOf<K extends "mode" | "approvalMode">(field: K, values: readonly Non
 	};
 }
 
-const MODES: readonly Mode[] = ["text", "json", "rpc", "rpc-ui", "acp"];
+const MODES: readonly Mode[] = ["text", "json", "rpc", "rpc-ui", "acp", "desktop"];
 // Mirrors `APPROVAL_MODES` in ../tools/approval, which reaches pi-utils at runtime.
 const APPROVAL_MODES: readonly ApprovalMode[] = ["always-ask", "always-ask-cached", "write", "yolo"];
 

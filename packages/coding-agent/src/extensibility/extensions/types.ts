@@ -642,7 +642,7 @@ export interface ExtensionModelQuery {
 }
 
 /** Runtime host mode exposed to Pi-compatible extensions. */
-export type ExtensionMode = "tui" | "rpc" | "json" | "print";
+export type ExtensionMode = "tui" | "rpc" | "json" | "print" | "desktop";
 
 /** Host wiring for the owning session's async jobs, backing `ctx.getAsyncJobSnapshot`/`ctx.cancelAsyncJob`. */
 export interface ExtensionAsyncJobAccess {

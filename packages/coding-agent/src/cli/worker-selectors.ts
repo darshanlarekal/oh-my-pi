@@ -7,6 +7,8 @@
  */
 /** Background self-update selector shared by the CLI dispatcher and `cli/auto-update.ts`. */
 export const AUTO_UPDATE_WORKER_ARG = "__omp_worker_auto_update";
+/** Agent worker selector for the in-process native desktop window. */
+export const DESKTOP_WORKER_ARG = "__omp_worker_desktop";
 /** Computer-worker selector shared by the CLI dispatcher and worker launcher. */
 export const COMPUTER_WORKER_ARG = "__omp_worker_computer";
 /** Parent-death watchdog thread selector shared by the CLI dispatcher and `startParentWatchdog`. */

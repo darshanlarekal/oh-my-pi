@@ -23,7 +23,7 @@ import {
 } from "./flag-tables";
 import { CliUsageError } from "./usage-error";
 
-export type Mode = "text" | "json" | "rpc" | "acp" | "rpc-ui";
+export type Mode = "text" | "json" | "rpc" | "acp" | "rpc-ui" | "desktop";
 
 export interface Args extends TableFlagFields {
 	profile?: string;

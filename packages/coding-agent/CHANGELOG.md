@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `omp desktop` (and `--mode desktop`), a native Rune workspace that runs the same agent session in-process with session resume, model selection, streaming replies, tool results, questions and approvals. Linux x64 only; build it with `bun run build:desktop`
 - With `task.crossInstance`, typing in a session gives the omp instances it messaged in the last 10 minutes a fresh 20-message budget, so human-in-the-loop exchanges between sessions are no longer refused ([#21241](https://github.com/can1357/oh-my-pi/issues/21241))
 - RPC-mode sessions (`--mode rpc`) now join cross-instance agent messaging like the TUI does, and prompts sent by the RPC client also refresh that budget ([#21241](https://github.com/can1357/oh-my-pi/issues/21241))
 - Transcript blocks for aborted replies now flag the interruption, including an Esc interrupt; a silent abort still ends the reply as done

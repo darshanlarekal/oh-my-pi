@@ -1,0 +1,42 @@
+[package]
+name = "omp-desktop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+# GUI libraries and Rune's patched graphics stack must not enter the CLI addon's
+# lockfile or its cross-platform Bazel builds.
+[workspace]
+resolver = "3"
+
+[dependencies]
+napi = { version = "3", default-features = true }
+napi-derive = "3"
+rune = { git = "https://github.com/anomalyco/rune", rev = "52f087ad5e5bbbc0c65b2c05275a571ffc0439ff", default-features = false, features = ["accessibility", "embedded-fonts", "wayland-csd-title"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "52f087ad5e5bbbc0c65b2c05275a571ffc0439ff" }
+serde_json = "1"
+
+[build-dependencies]
+napi-build = "2"
+
+# Cargo only applies patches declared by the consuming workspace.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "52f087ad5e5bbbc0c65b2c05275a571ffc0439ff" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "52f087ad5e5bbbc0c65b2c05275a571ffc0439ff" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "52f087ad5e5bbbc0c65b2c05275a571ffc0439ff" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "52f087ad5e5bbbc0c65b2c05275a571ffc0439ff" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "52f087ad5e5bbbc0c65b2c05275a571ffc0439ff" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "52f087ad5e5bbbc0c65b2c05275a571ffc0439ff" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "52f087ad5e5bbbc0c65b2c05275a571ffc0439ff" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "52f087ad5e5bbbc0c65b2c05275a571ffc0439ff" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "52f087ad5e5bbbc0c65b2c05275a571ffc0439ff" }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "debuginfo"

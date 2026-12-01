@@ -160,7 +160,12 @@
 		"gen:bundle": "bun --cwd=packages/coding-agent run gen:bundle",
 		"gen:rpc": "bun --cwd=packages/coding-agent run gen:rpc",
 		"gen:glyphs": "bun --cwd=packages/tui run gen:glyphs",
-		"check-spoofed-versions": "bun scripts/check-spoofed-versions.ts"
+		"check-spoofed-versions": "bun scripts/check-spoofed-versions.ts",
+		"build:desktop": "bun scripts/build-desktop.ts",
+		"build:desktop-binary": "OMP_DESKTOP_PROFILE=release bun run build:desktop && OMP_DESKTOP_BINARY=1 bun packages/coding-agent/scripts/build-binary.ts",
+		"check:desktop": "cargo check --manifest-path crates/desktop/Cargo.toml --all-targets",
+		"dev:desktop": "bun --cwd=packages/coding-agent src/cli.ts desktop",
+		"test:desktop": "cargo test --manifest-path crates/desktop/Cargo.toml"
 	},
 	"devDependencies": {
 		"@types/bun": "catalog:",

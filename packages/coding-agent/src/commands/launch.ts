@@ -37,6 +37,17 @@ export default class Index extends Command {
 			throw error;
 		}
 		if (process.env.PI_TIMING) logger.startTiming();
+		if (parsed.mode === "desktop") {
+			// Command boundary: the native desktop graph stays out of ordinary launches.
+			const { launchDesktop } = await import("../modes/desktop/launcher");
+			try {
+				await launchDesktop(parsed, args);
+			} catch (error) {
+				process.stderr.write(`error: ${error instanceof Error ? error.message : String(error)}\n`);
+				process.exitCode = 1;
+			}
+			return;
+		}
 		const runRootCommand = await logger.time("loadRootCommand", loadRunRootCommand);
 		try {
 			await runRootCommand(parsed, args);

@@ -43,6 +43,7 @@ import { scanPrepaintArgv } from "./cli/prepaint";
 import {
 	AUTO_UPDATE_WORKER_ARG,
 	COMPUTER_WORKER_ARG,
+	DESKTOP_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
 	STATS_ACTIVITY_WORKER_ARG,
 	SUBAGENT_WORKER_ARG,
@@ -253,6 +254,14 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		if (parentPort) installWorkerInbox(parentPort);
 		const { startComputerWorker } = await import("./tools/computer/worker-entry");
 		startComputerWorker();
+		return true;
+	}
+	if (arg === DESKTOP_WORKER_ARG) {
+		// Agent worker beside the native Rune window; its init message is posted
+		// before this import yields, so the inbox must exist in the sync prefix.
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		await import("./modes/desktop/worker");
 		return true;
 	}
 	if (arg === JS_EVAL_WORKER_ARG) {

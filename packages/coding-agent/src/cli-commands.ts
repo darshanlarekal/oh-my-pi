@@ -33,6 +33,11 @@ export const commands: CommandEntry[] = [
 		},
 	},
 	{
+		name: "desktop",
+		load: () => import("./commands/desktop").then(m => m.default),
+		help: commandHelp.desktopHelp,
+	},
+	{
 		name: "acp",
 		load: () => import("./commands/acp").then(m => m.default),
 		help: commandHelp.acpHelp,
@@ -337,7 +342,7 @@ for (const command of commands) {
 }
 
 /** Commands that accept launch-global flags before their command token. */
-export const LAUNCH_FLAG_COMMANDS: Readonly<Record<string, true>> = { launch: true, acp: true };
+export const LAUNCH_FLAG_COMMANDS: Readonly<Record<string, true>> = { launch: true, acp: true, desktop: true };
 
 /** Whether a token names a registered top-level command or alias. */
 export function isSubcommand(first: string | undefined): boolean {

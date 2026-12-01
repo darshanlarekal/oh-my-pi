@@ -2,6 +2,7 @@
 // absent on cross-compiling release runners.
 import { USER_AGENT } from "@oh-my-pi/pi-utils/dirs";
 import { embeddedAddonFiles, type NativeEmbedTarget } from "../../natives/scripts/embed-native";
+import { embeddedDesktopFiles } from "./embed-desktop";
 import { buildDocsIndexPayload } from "./generate-docs-index";
 import { embeddedRelayExtensionFiles } from "./embed-relay-extension";
 import { createJsonParsePlugin } from "./json-parse-plugin";
@@ -27,6 +28,8 @@ export interface CodingAgentCompileOptions {
 	 * compiles without one (probe builds that never load the addon).
 	 */
 	readonly native: NativeEmbedTarget | null;
+	/** Native desktop addon to embed for `omp desktop`; `null` builds a CLI-only binary. */
+	readonly desktop?: NativeEmbedTarget | null;
 	/** Optional cross-compilation runtime target. */
 	readonly target?: Bun.Build.CompileTarget;
 	/** Optional unmodified Bun executable used as the standalone runtime template. */
@@ -53,6 +56,7 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			external: [...COMPILED_EXTERNAL_DEPENDENCIES],
 			files: {
 				...(options.native ? await embeddedAddonFiles(options.native) : {}),
+				...(options.desktop ? await embeddedDesktopFiles(options.desktop) : {}),
 				...(await embeddedRelayExtensionFiles()),
 			},
 			define: {

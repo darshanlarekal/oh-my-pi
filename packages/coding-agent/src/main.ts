@@ -1767,18 +1767,22 @@ export async function runRootCommand(
 		let cwd = getProjectDir();
 		// Classified before opening storage so database connections pick the right busy timeout.
 		const isProtocolMode = isRpcMode(mode) || mode === "acp";
-		// Protocol modes own stdin; reading it as a prompt would consume JSON-RPC frames.
-		const pipedInput = isProtocolMode ? undefined : await logger.time("readPipedInput", readPipedInput);
+		const isDesktop = parsedArgs.mode === "desktop";
+		// Protocol modes and the desktop worker have no prompt-bearing stdin.
+		const pipedInput = isProtocolMode || isDesktop ? undefined : await logger.time("readPipedInput", readPipedInput);
 		// Without a terminal on stdin the TUI cannot run: such a launch is always headless.
 		const autoPrint =
 			(pipedInput !== undefined || process.stdin.isTTY !== true) &&
 			!parsedArgs.print &&
 			parsedArgs.mode === undefined;
 		const isInteractive = !parsedArgs.print && !autoPrint && parsedArgs.mode === undefined;
+		// The native workspace is a human UI without a terminal: it shares session
+		// persistence and approvals with the TUI, never its stdin or first frame.
+		const isHumanUi = isInteractive || isDesktop;
 		// The TUI owns its Tern pane or cmux workspace; omp processes it starts keep their browser tabs out.
 		if (isInteractive) claimTerminal();
 		// Before session resolution, so a usage error leaves no forked/imported transcript behind.
-		validateGoalLaunch(parsedArgs, isInteractive);
+		validateGoalLaunch(parsedArgs, isHumanUi);
 		validateRestoreLaunch(parsedArgs, isInteractive);
 		// An argv prompt is settled only by the post-extension reparse; fail early only when unambiguous.
 		const autoPrintNeedsArgPrompt = autoPrint && pipedInput === undefined;
@@ -1855,11 +1859,11 @@ export async function runRootCommand(
 		}
 
 		// --print-thoughts must surface reasoning, so a passive omitThinking cannot suppress the summaries.
-		if (parsedArgs.printThoughts && !isProtocolMode && !isInteractive) {
+		if (parsedArgs.printThoughts && !isProtocolMode && !isHumanUi) {
 			cfgOmitThinking.override(settingsInstance, false);
 		}
 		// Print, RPC and ACP callers outlive the session and use the servers a run leaves, as `nohup cmd &` does.
-		if (!isInteractive) {
+		if (!isHumanUi) {
 			cfgLaunchPersist.override(settingsInstance, true);
 			cfgBashReapBackground.override(settingsInstance, false);
 		}
@@ -1867,7 +1871,7 @@ export async function runRootCommand(
 		if (parsedArgs.advisor) cfgAdvisorEnabled.override(settingsInstance, true);
 		if (parsedArgs.waitAsync) cfgAsyncPrintWake.override(settingsInstance, true);
 		// Without print wake, a promoted job's follow-up never arrives: keep long calls in the foreground (#20971).
-		if (!isInteractive && !isProtocolMode && !cfgAsyncPrintWake.get(settingsInstance)) {
+		if (!isHumanUi && !isProtocolMode && !cfgAsyncPrintWake.get(settingsInstance)) {
 			cfgBashAutoBackgroundEnabled.override(settingsInstance, false);
 			cfgEvalAutoBackgroundEnabled.override(settingsInstance, false);
 		}
@@ -1983,7 +1987,7 @@ export async function runRootCommand(
 						parsedArgs,
 						cwd,
 						settingsInstance,
-						isProtocolMode ? keepSessionInPlace : promptMoveSession,
+						isProtocolMode || isDesktop ? keepSessionInPlace : promptMoveSession,
 						{
 							nativeFlagOwnership: "preliminary",
 							onSessionContinuation: continuation => resumedContinuations.push(continuation),
@@ -2024,7 +2028,8 @@ export async function runRootCommand(
 
 		// `--resume` without a value opens the picker. Under --no-session the deferred persistence check
 		// rejects a native --resume, so the picker must not run first.
-		if (parsedArgs.resume === true && !parsedArgs.fork && !parsedArgs.noSession) {
+		// The desktop window owns `--resume` without a value: its session rail is the picker.
+		if (parsedArgs.resume === true && !parsedArgs.fork && !parsedArgs.noSession && !isDesktop) {
 			const folder = await logger.time(
 				"SessionManager.listForPicker",
 				SessionManager.listForPicker,
@@ -2069,13 +2074,16 @@ export async function runRootCommand(
 			await adoptResumedProject(manager, chosen.cwd || manager.getRecordedCwd() || manager.getCwd());
 		}
 
+		const desktopNotices: string[] = [];
 		const startupNotice = (message: string, options?: { plainNewline?: boolean }): void => {
-			if (isInteractive) notifs.push({ kind: "warn", message });
+			if (isDesktop) desktopNotices.push(message);
+			else if (isInteractive) notifs.push({ kind: "warn", message });
 			else process.stderr.write(options?.plainNewline ? `${chalk.yellow(message)}\n` : chalk.yellow(`${message}\n`));
 		};
 		// An interactive launch writes nothing before its UI: the first paint clears the screen.
 		const startupWarning = (warning: string): void => {
-			if (isInteractive) notifs.push({ kind: "warn", message: warning });
+			if (isDesktop) desktopNotices.push(warning);
+			else if (isInteractive) notifs.push({ kind: "warn", message: warning });
 			else writeStartupWarning(warning);
 		};
 		for (const continuation of resumedContinuations) {
@@ -2117,12 +2125,12 @@ export async function runRootCommand(
 			return Object.assign(options, {
 				authStorage,
 				modelRegistry,
-				hasUI: isInteractive || mode === "rpc-ui",
-				allowSessionModelFallback: isInteractive,
-				settingsApproval: isInteractive,
+				hasUI: isHumanUi || mode === "rpc-ui",
+				allowSessionModelFallback: isHumanUi,
+				settingsApproval: isHumanUi,
 				tuiTranscript: isInteractive,
-				autoTitle: isInteractive,
-				deferHintCompression: isInteractive,
+				autoTitle: isHumanUi,
+				deferHintCompression: isHumanUi,
 				settings: settingsInstance,
 				telemetry: startupTelemetry,
 				topLevelExtensions: startupTopLevelExtensions,
@@ -2182,7 +2190,7 @@ export async function runRootCommand(
 			const result = await logger.time("createAgentSession", createAgentSessionImpl, options);
 			// Background discovery would contend with createAgentSession's parallel arms; interactive startup
 			// defers it further, behind the first frame.
-			if (!isInteractive) modelRegistry.refreshInBackground();
+			if (!isHumanUi) modelRegistry.refreshInBackground();
 			return result;
 		};
 
@@ -2333,9 +2341,9 @@ export async function runRootCommand(
 			preloadedExtensions: extensionsResult,
 			deferredExtensionPaths: extensionsResult.deferredPaths,
 			deferRetryFallbackValidation: true,
-			deferInteractiveStartupWork: isInteractive,
+			deferInteractiveStartupWork: isHumanUi,
 			deferStartupModelCacheHydration:
-				isInteractive &&
+				isHumanUi &&
 				deps.createAgentSession === undefined &&
 				!(cfgPlanEnabled.get(settingsInstance) && cfgPlanDefaultOnStartup.get(settingsInstance)),
 		};
@@ -2345,7 +2353,7 @@ export async function runRootCommand(
 		try {
 			createdSession = await createStartupSession();
 		} catch (error) {
-			if (!isInteractive || !autoResumed || !sessionManager || !(error instanceof SessionModelRestoreError)) {
+			if (!isHumanUi || !autoResumed || !sessionManager || !(error instanceof SessionModelRestoreError)) {
 				if (isRpcMode(mode) && error instanceof SessionModelRestoreError) {
 					await writeRpcModelRestoreNotice(error.message);
 				}
@@ -2377,7 +2385,7 @@ export async function runRootCommand(
 			startDeferredInteractiveWork,
 		} = createdSession;
 		// Long-lived hosts join the agent mesh; an RPC client (e.g. a web UI) stands in for the user.
-		if (isInteractive || isRpcMode(mode)) {
+		if (isHumanUi || isRpcMode(mode)) {
 			session.addDisposer(bindAgentMesh(sessionOptions.cwd ?? getProjectDir(), settingsInstance, session));
 		}
 		if (!isInteractive) session.validateRetryFallbackChains();
@@ -2454,9 +2462,9 @@ export async function runRootCommand(
 		}
 		// Interactive-only warmup runs after the live composer has had time to handle input; first-turn
 		// dependencies (deferred extensions and MCP) also start on demand.
-		const startDeferredStartupWork = (interactive: InteractiveMode): void => {
+		const startDeferredStartupWork = (interactive?: InteractiveMode): void => {
 			startDeferredInteractiveWork?.();
-			if (showsStartupChangelog) {
+			if (interactive && showsStartupChangelog) {
 				void resolveStartupChangelogForDisplay({
 					mode: cfgStartupChangelogMode.get(settingsInstance),
 					currentVersion: VERSION,
@@ -2510,7 +2518,7 @@ export async function runRootCommand(
 		for (const warning of modelRegistry.drainConfigWarnings()) startupWarning(warning);
 		if (modelRegistryError) notifs.push({ kind: "error", message: modelRegistryError.message });
 
-		if (!isInteractive && !session.model) {
+		if (!isHumanUi && !session.model) {
 			if (modelRegistryError) process.stderr.write(`${chalk.red(modelRegistryError.message)}\n\n`);
 			process.stderr.write(`${chalk.red(modelFallbackMessage || "No models available.")}\n`);
 			const availableModels = modelRegistry.getAvailable();
@@ -2545,7 +2553,7 @@ export async function runRootCommand(
 			process.exit(1);
 		}
 
-		if (isRpcMode(mode) || isInteractive) {
+		if (isRpcMode(mode) || isHumanUi) {
 			// Long-lived hosts apply on-disk config edits live (no-op unless this is the persisting global instance).
 			settingsInstance.startWatching();
 			postmortem.register("settings-file-watcher", () => settingsInstance.stopWatching(), { exitOnly: true });
@@ -2561,6 +2569,22 @@ export async function runRootCommand(
 				subagentEventBus,
 				mcpManager,
 				input: rpcInput,
+			});
+		} else if (isDesktop) {
+			const { runDesktopMode } = await import("./modes/desktop/host");
+			stopStartupWatchdog();
+			logger.endTiming();
+			await runDesktopMode({
+				session,
+				setToolUIContext,
+				parsedArgs: initialArgs,
+				settings: settingsInstance,
+				modelRegistry,
+				initialMessage,
+				initialImages,
+				messages: initialArgs.messages,
+				notices: desktopNotices,
+				startDeferredWork: () => startDeferredStartupWork(),
 			});
 		} else if (isInteractive) {
 			const versionCheckPromise = checkForNewVersion(VERSION).catch(() => undefined);
@@ -2621,7 +2645,7 @@ export async function runRootCommand(
 			if (!$env.PI_TIMING) logger.endTiming();
 			const { runPrintMode } = await import("./modes/print-mode");
 			const exitCode = await runPrintMode(session, {
-				mode,
+				mode: mode === "desktop" ? "text" : mode,
 				messages: initialArgs.messages,
 				initialMessage,
 				initialImages,
