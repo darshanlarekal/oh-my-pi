@@ -25,16 +25,30 @@ export interface DesktopChoice {
 	label: string;
 }
 
+export interface DesktopProject {
+	path: string;
+	label: string;
+}
+
 export interface DesktopSession {
 	id: string;
 	label: string;
 	group: string;
+	projectPath: string;
 }
 
 export interface DesktopModel {
 	id: string;
 	label: string;
 	provider: string;
+}
+
+export interface DesktopPreferences {
+	colorScheme: string;
+	tabLayout: string;
+	steeringMode: string;
+	titleGenerator: string;
+	defaultModelId: string;
 }
 
 export interface DesktopWorkspace {
@@ -48,9 +62,14 @@ export interface DesktopWorkspace {
 	modelProvider: string;
 	effortId: string;
 	startOnHome: boolean;
+	sessionSwitched: boolean;
 	efforts: DesktopChoice[];
 	sessions: DesktopSession[];
 	models: DesktopModel[];
+	projects: DesktopProject[];
+	preferences: DesktopPreferences;
+	openedProject: string;
+	projectsLoading: boolean;
 }
 
 export interface DesktopField {
@@ -79,6 +98,9 @@ export interface DesktopBinding {
 	setRows(rows: DesktopRow[]): void;
 	setRow(index: number, row: DesktopRow): void;
 	setBusy(busy: boolean): void;
+	setSwitching(switching: boolean): void;
+	setProjectOpenError(message: string): void;
+	setSettingsStatus(message: string): void;
 	setDialog(dialog: DesktopDialog | null): void;
 	setStatus(status: string): void;
 	heartbeat(): void;
@@ -112,6 +134,9 @@ interface NativeDesktopController {
 	setRows(rows: DesktopRow[]): void;
 	setRow(index: number, row: DesktopRow): void;
 	setBusy(busy: boolean): void;
+	setSwitching(switching: boolean): void;
+	setProjectOpenError(message: string): void;
+	setSettingsStatus(message: string): void;
 	setDialog(dialog: DesktopDialog | null): void;
 	setStatus(status: string): void;
 	heartbeat(): void;
@@ -172,6 +197,9 @@ export function createDesktopController(
 		setRows: rows => native.setRows(rows),
 		setRow: (index, row) => native.setRow(index, row),
 		setBusy: busy => native.setBusy(busy),
+		setSwitching: switching => native.setSwitching(switching),
+		setProjectOpenError: message => native.setProjectOpenError(message),
+		setSettingsStatus: message => native.setSettingsStatus(message),
 		setDialog: dialog => native.setDialog(dialog),
 		setStatus: status => native.setStatus(status),
 		heartbeat: () => native.heartbeat(),

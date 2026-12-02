@@ -18,6 +18,9 @@ function fakeBinding(): FakeBinding {
 			setRows: () => {},
 			setRow: () => {},
 			setBusy: () => {},
+			setSwitching: () => {},
+			setProjectOpenError: () => {},
+			setSettingsStatus: () => {},
 			setDialog: dialog => {
 				current = dialog;
 				dialogs.push(dialog);

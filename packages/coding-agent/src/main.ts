@@ -9,11 +9,13 @@ import { ensureSqliteLockShim, errorMessage, isEnoent, isEnotdir } from "@oh-my-
 import { bindAgentMesh } from "./irc/mesh";
 import {
 	APP_NAME,
+	directoryIsEnterable,
 	directoryIsMissing,
 	getAgentDir,
 	getLogPath,
 	getProjectDir,
 	normalizePathForComparison,
+	setLogicalProjectDir,
 	setProjectDir,
 	VERSION,
 } from "@oh-my-pi/pi-utils/dirs";
@@ -1040,12 +1042,14 @@ async function switchToResumedProject(
 	activeSettings: Settings,
 	pluginPreloadPromise: Promise<unknown>,
 	sessionManager: SessionManager,
+	logicalOnly: boolean,
 ): Promise<ResumedProjectResult> {
 	const launchCwd = getProjectDir();
+	const changeDirectory = logicalOnly ? setLogicalProjectDir : setProjectDir;
 	if (
 		!resumedCwd ||
 		normalizePathForComparison(resumedCwd) === normalizePathForComparison(launchCwd) ||
-		(await directoryIsMissing(resumedCwd))
+		(!logicalOnly && (await directoryIsMissing(resumedCwd)))
 	) {
 		return { cwd: launchCwd };
 	}
@@ -1053,7 +1057,10 @@ async function switchToResumedProject(
 	// Let the launch-cwd preload settle before clearing and re-warming its caches.
 	await pluginPreloadPromise.catch(() => {});
 	try {
-		setProjectDir(resumedCwd);
+		if (logicalOnly && !(await directoryIsEnterable(resumedCwd))) {
+			throw new Error("Project directory is missing or cannot be entered");
+		}
+		changeDirectory(resumedCwd);
 	} catch (error) {
 		logger.warn("Could not switch to resumed project directory", { cwd: resumedCwd, error: String(error) });
 		sessionManager.setCwdWithoutRelocation(launchCwd);
@@ -1075,7 +1082,7 @@ async function switchToResumedProject(
 		// target-scoped cwd with launch-scoped settings.
 		logger.warn("Could not rescope to resumed project directory", { cwd, error: String(error) });
 		try {
-			setProjectDir(launchCwd);
+			changeDirectory(launchCwd);
 			sessionManager.setCwdWithoutRelocation(launchCwd);
 			clearPluginRootsAndCaches();
 			await preloadPluginRoots(os.homedir(), launchCwd);
@@ -1995,6 +2002,7 @@ export async function runRootCommand(
 					),
 		);
 		const autoResumed = !explicitSessionSelection && parsedArgs.continue === true;
+		const desktopNotices: string[] = [];
 
 		/** Moves startup into a resumed session's recorded project, re-resolving its settings-derived scope. */
 		const adoptResumedProject = async (manager: SessionManager, recordedCwd: string | undefined) => {
@@ -2004,11 +2012,13 @@ export async function runRootCommand(
 				settingsInstance,
 				pluginPreloadPromise,
 				manager,
+				isDesktop,
 			);
 			cwd = resumedProject.cwd;
 			if (resumedProject.chdirFailed) {
 				const notice = `Could not switch to resumed project ${resumedProject.chdirFailed}; staying in ${cwd}.`;
-				if (isInteractive) notifs.push({ kind: "warn", message: notice });
+				if (isDesktop) desktopNotices.push(notice);
+				else if (isInteractive) notifs.push({ kind: "warn", message: notice });
 				else writeStartupNotice(parsedArgs, `${chalk.yellow(notice)}\n`);
 			}
 			if (cwd !== previousCwd) {
@@ -2017,7 +2027,11 @@ export async function runRootCommand(
 				scopedModels = await resolveStartupScopedModels();
 			}
 		};
-		if ((typeof parsedArgs.resume === "string" || foreignSource) && sessionManager && !parsedArgs.noSession) {
+		if (
+			(typeof parsedArgs.resume === "string" || foreignSource || isDesktop) &&
+			sessionManager &&
+			!parsedArgs.noSession
+		) {
 			await adoptResumedProject(sessionManager, sessionManager.getRecordedCwd() ?? sessionManager.getCwd());
 		}
 
@@ -2074,7 +2088,6 @@ export async function runRootCommand(
 			await adoptResumedProject(manager, chosen.cwd || manager.getRecordedCwd() || manager.getCwd());
 		}
 
-		const desktopNotices: string[] = [];
 		const startupNotice = (message: string, options?: { plainNewline?: boolean }): void => {
 			if (isDesktop) desktopNotices.push(message);
 			else if (isInteractive) notifs.push({ kind: "warn", message });
@@ -2509,9 +2522,11 @@ export async function runRootCommand(
 		watchScopedModelSettings(session, parsedArgs, modelRegistry, settingsInstance);
 
 		if (modelFallbackMessage) {
-			notifs.push({ kind: "warn", message: modelFallbackMessage });
-			// Non-interactive runs report a substitute model on stderr; a run with no model reports below.
-			if (!isInteractive && session.model) writeStartupWarning(modelFallbackMessage);
+			if (isDesktop) desktopNotices.push(modelFallbackMessage);
+			else {
+				notifs.push({ kind: "warn", message: modelFallbackMessage });
+				if (!isInteractive && session.model) writeStartupWarning(modelFallbackMessage);
+			}
 		}
 
 		const modelRegistryError = modelRegistry.getError();

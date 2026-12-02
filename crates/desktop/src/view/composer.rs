@@ -45,7 +45,17 @@ pub(super) fn draft(
 				.w_full()
 				.max_w(DRAFT_W)
 				.child(prompt(s, kit))
-				.children(location(s, kit)),
+				.children(location(s, kit))
+				.children((!s.status.trim().is_empty()).then(|| {
+					text(s.status.as_str())
+						.key("status")
+						.role("status")
+						.font(UI)
+						.color(kit.c.text_muted)
+						.wrap()
+						.mt(4.0)
+						.px(14.0)
+				})),
 		)
 }
 
@@ -133,7 +143,7 @@ fn location(s: &State, kit: &Kit) -> Option<El> {
 }
 
 fn ready(s: &State) -> bool {
-	!s.workspace.model_id.is_empty() && !s.closing
+	!s.workspace.model_id.is_empty() && !s.closing && !s.switching
 }
 
 fn submit(s: &mut State, _: &mut Tx) {
@@ -172,7 +182,9 @@ fn prompt(s: &State, kit: &Kit) -> El {
 		&& w.project_path.is_empty()
 		&& w.models.is_empty()
 		&& w.model_id.is_empty();
-	let placeholder = if starting {
+	let placeholder = if s.switching {
+		"Switching sessions…"
+	} else if starting {
 		if s.status.starts_with("Startup failed") {
 			"Session could not start"
 		} else {
@@ -244,7 +256,14 @@ fn prompt(s: &State, kit: &Kit) -> El {
 	} else {
 		format!("Model: {} / {model_label}", w.model_provider)
 	};
-	let model = trigger(s, kit, Picker::Model, model_title, model_content, !s.closing && !starting);
+	let model = trigger(
+		s,
+		kit,
+		Picker::Model,
+		model_title,
+		model_content,
+		!s.closing && !s.switching && !starting,
+	);
 	let mut toolbar = row()
 		.key("composer-toolbar")
 		.w_full()

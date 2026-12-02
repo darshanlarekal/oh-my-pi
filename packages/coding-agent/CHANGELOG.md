@@ -58,6 +58,7 @@
 
 ### Changed
 
+- Desktop Home lists saved chats across projects, can open new directories, and links to native Settings
 - The native desktop uses the OpenCode Rune layout, with Home and session tabs, a centered composer, a searchable model picker, and inline questions and approvals
 - Opening a compacted session no longer shows a notice; the context gauge shows the compaction count instead (`1M ×2`)
 - `/move` and `/wt` interrupt a running turn instead of waiting, and record the move so the agent knows its new working directory

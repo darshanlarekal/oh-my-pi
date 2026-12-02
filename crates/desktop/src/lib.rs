@@ -32,10 +32,18 @@ pub struct DesktopChoice {
 
 #[napi(object)]
 #[derive(Clone, Debug, Default)]
-pub struct DesktopSession {
-	pub id:    String,
+pub struct DesktopProject {
+	pub path:  String,
 	pub label: String,
-	pub group: String,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct DesktopSession {
+	pub id:           String,
+	pub label:        String,
+	pub group:        String,
+	pub project_path: String,
 }
 
 #[napi(object)]
@@ -44,6 +52,16 @@ pub struct DesktopModel {
 	pub id:       String,
 	pub label:    String,
 	pub provider: String,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct DesktopPreferences {
+	pub color_scheme:     String,
+	pub tab_layout:       String,
+	pub steering_mode:    String,
+	pub title_generator:  String,
+	pub default_model_id: String,
 }
 
 #[napi(object)]
@@ -59,9 +77,14 @@ pub struct DesktopWorkspace {
 	pub model_provider:    String,
 	pub effort_id:         String,
 	pub start_on_home:     bool,
+	pub session_switched:  bool,
 	pub efforts:           Vec<DesktopChoice>,
 	pub sessions:          Vec<DesktopSession>,
 	pub models:            Vec<DesktopModel>,
+	pub projects:          Vec<DesktopProject>,
+	pub preferences:       DesktopPreferences,
+	pub opened_project:    String,
+	pub projects_loading:  bool,
 }
 
 /// One rendered workspace row: a user prompt, assistant text, tool call,
@@ -107,8 +130,8 @@ pub struct DesktopAnswer {
 	pub value: String,
 }
 
-/// A gesture the window sends to the agent worker. `kind` is `send`, `stop`,
-/// `retry`, `new`, `resume`, `model`, `effort`, `answer`, `cancel` or `edit`.
+/// A gesture the window sends to the agent worker. The context for a `new`
+/// action is the requested project; a `resume` carries the saved session path.
 #[napi(object)]
 #[derive(Clone, Debug, Default)]
 pub struct DesktopAction {
@@ -159,10 +182,13 @@ fn now_ms() -> u64 {
 /// Updates the window applies on the UI thread. Values are owned so a worker
 /// can queue them without borrowing its own state.
 enum Command {
-	Workspace(DesktopWorkspace),
+	Workspace(Box<DesktopWorkspace>),
 	Rows(Vec<DesktopRow>),
 	Row(u32, DesktopRow),
 	Busy(bool),
+	Switching(bool),
+	ProjectOpenError(String),
+	SettingsStatus(String),
 	Dialog(Option<DesktopDialog>),
 	Status(String),
 	RequestClose,
@@ -370,7 +396,7 @@ impl DesktopController {
 
 	#[napi]
 	pub fn set_workspace(&self, workspace: DesktopWorkspace) {
-		slot(&self.token).apply(Command::Workspace(workspace));
+		slot(&self.token).apply(Command::Workspace(Box::new(workspace)));
 	}
 
 	#[napi]
@@ -386,6 +412,21 @@ impl DesktopController {
 	#[napi]
 	pub fn set_busy(&self, busy: bool) {
 		slot(&self.token).apply(Command::Busy(busy));
+	}
+
+	#[napi]
+	pub fn set_switching(&self, switching: bool) {
+		slot(&self.token).apply(Command::Switching(switching));
+	}
+
+	#[napi]
+	pub fn set_project_open_error(&self, message: String) {
+		slot(&self.token).apply(Command::ProjectOpenError(message));
+	}
+
+	#[napi]
+	pub fn set_settings_status(&self, message: String) {
+		slot(&self.token).apply(Command::SettingsStatus(message));
 	}
 
 	#[napi]

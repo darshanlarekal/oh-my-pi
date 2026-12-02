@@ -5,6 +5,7 @@
  */
 import { all, type AnySetting, Setting } from "./registry";
 import * as modesSettings from "../modes/settings";
+import * as desktopSettings from "../modes/desktop/settings-keys";
 import * as sessionSettings from "../session/settings";
 import * as advisorSettings from "../advisor/settings";
 import * as configModelSettings from "./model-settings";
@@ -51,6 +52,7 @@ import * as auxiliaryModelPolicy from "./auxiliary-model-policy";
 const DOMAINS: readonly Readonly<Record<string, unknown>>[] = [
 	configModelSettings,
 	modesSettings,
+	desktopSettings,
 	sessionSettings,
 	telemetrySettings,
 	advisorSettings,

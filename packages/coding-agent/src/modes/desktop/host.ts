@@ -7,23 +7,31 @@
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { repoForDisplay } from "@oh-my-pi/pi-natives/vcs";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, normalizePathForComparison, resolveEquivalentPath, setLogicalProjectDir } from "@oh-my-pi/pi-utils";
 import type { Args } from "../../cli/args";
 import type { ModelRegistry } from "../../config/model-registry";
 import { formatModelStringWithRouting } from "../../config/model-resolver";
 import { Settings } from "../../config/settings";
 import { setCfgApprovalHost } from "../../internal-urls/cfg-protocol";
 import type { ExtensionUIContext } from "../../extensibility/extensions/types";
+import { rescopeSessionToCwd } from "../../session/cwd-rescope";
 import type { AgentSession } from "../../session/agent-session";
 import type { AgentSessionEvent } from "../../session/agent-session-events";
+import { readSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
-import type { SessionInfo } from "../../session/session-listing";
 import { initializeExtensions } from "../runtime-init";
 import { formatProviderName } from "../view-model/chrome/format";
-import type { DesktopAction, DesktopSession } from "./binding";
+import type { DesktopAction } from "./binding";
 import { desktopBridge, setDesktopActionHandler } from "./bridge";
 import { createDesktopUIContext, DesktopDialogQueue } from "./dialogs";
 import { desktopClosed, notifyDesktopReady, requestDesktopClose, waitForDesktopClose } from "./lifecycle";
+import { DesktopProjects, desktopTitle, openProjectPath } from "./projects";
+import {
+	applyDesktopPreference,
+	readDesktopPreferences,
+	readDesktopProjectPaths,
+	rememberDesktopProject,
+} from "./settings";
 import { DesktopTranscript } from "./transcript";
 
 /** What `runRootCommand` hands the desktop dispatcher. */
@@ -53,20 +61,29 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 	let closed = false;
 	const manager = session.sessionManager;
 	const { parsedArgs, modelRegistry, settings } = options;
+	const history = new DesktopProjects(!parsedArgs.noSession);
+	const runtimeReady = Promise.withResolvers<void>();
+	const sessionDir = parsedArgs.sessionDir ? path.resolve(parsedArgs.sessionDir) : undefined;
+	const launchSessionId = manager.getSessionId();
+	const pendingSessionReads = new Map<string, symbol>();
+	let pendingSettings = Promise.resolve();
 	let projectPath = manager.getCwd();
+	let projectIdentity = resolveEquivalentPath(projectPath);
 	let branch = "";
-	let sessions: DesktopSession[] = [];
-	let workspaceReady = false;
-	let reloadVersion = 0;
+	let branchVersion = 0;
+	let switching = false;
+	let openedProject = "";
 
 	let startOnHome = parsedArgs.resume === true && !parsedArgs.noSession && !parsedArgs.fork;
-	const publishWorkspace = (): void => {
-		if (closed || !workspaceReady || manager.getCwd() !== projectPath) return;
+	const publishWorkspace = (committedSwitch = false): void => {
+		if (closed || (switching && !committedSwitch) || manager.getCwd() !== projectPath) return;
 		const model = session.model;
+		const title = manager.getSessionName()?.trim();
+		const projects = history.snapshot(projectIdentity, readDesktopProjectPaths(settings));
 		binding.setWorkspace({
-			title: manager.getSessionName()?.trim() || "New session",
-			projectName: path.basename(projectPath) || projectPath,
-			projectPath,
+			title: title ? desktopTitle(title) : "New session",
+			projectName: path.basename(projectIdentity) || projectIdentity,
+			projectPath: projectIdentity,
 			branch,
 			activeSessionId: manager.isSessionOnDisk() ? (manager.getSessionFile() ?? "") : "",
 			modelId: model ? formatModelStringWithRouting(model) : "",
@@ -78,7 +95,11 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 				id,
 				label: id[0].toUpperCase() + id.slice(1),
 			})),
-			sessions,
+			...projects,
+			preferences: readDesktopPreferences(session.settings),
+			openedProject,
+			projectsLoading: history.loading,
+			sessionSwitched: committedSwitch,
 			models: modelRegistry.getAvailable().map(candidate => ({
 				id: formatModelStringWithRouting(candidate),
 				label: candidate.name || candidate.id,
@@ -86,54 +107,171 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 			})),
 		});
 		startOnHome = false;
+		openedProject = "";
 	};
 
-	const refreshWorkspace = async (): Promise<void> => {
-		if (closed) return;
-		const version = ++reloadVersion;
-		const cwd = manager.getCwd();
-		const [listing, currentBranch] = await Promise.all([
-			listRecentSessions(cwd, parsedArgs, settings),
-			readBranch(cwd),
-		]);
-		if (closed || version !== reloadVersion) return;
-		sessions = projectSessions(listing.sessions);
-		projectPath = cwd;
-		branch = currentBranch;
-		workspaceReady = true;
-		publishWorkspace();
-		void listing.complete.then(
-			complete => {
-				if (complete === listing.sessions || closed || version !== reloadVersion) return;
-				sessions = projectSessions(complete);
-				publishWorkspace();
-			},
-			error => logger.warn("Desktop could not finish listing sessions", { error: errorMessage(error) }),
-		);
-	};
-
-	const syncSession = async (): Promise<void> => {
-		if (closed) return;
-		const cwd = manager.getCwd();
-		if (cwd !== projectPath) {
-			projectPath = cwd;
-			branch = "";
-			sessions = [];
+	const loadHistory = async (): Promise<void> => {
+		try {
+			const listing = await SessionManager.listAllForPicker(undefined, sessionDir);
+			if (closed) return;
+			history.setListing(listing.sessions, true);
+			publishWorkspace();
+			const complete = await listing.complete;
+			if (closed) return;
+			history.setListing(complete, false);
+		} catch (error) {
+			logger.warn("Desktop could not list sessions", { error: errorMessage(error) });
+			history.loading = false;
 		}
 		publishWorkspace();
-		transcript.hydrate(session.agent.state.messages);
-		binding.setBusy(session.isStreaming);
-		await refreshWorkspace();
 	};
 
-	const refreshAfterTurn = async (): Promise<void> => {
+	const refreshBranch = async (): Promise<void> => {
+		const version = ++branchVersion;
+		const cwd = projectPath;
+		const next = await readBranch(cwd);
+		if (closed || version !== branchVersion || next === branch) return;
+		branch = next;
+		publishWorkspace();
+	};
+
+	const refreshSession = async (file: string | undefined): Promise<void> => {
+		if (!file || closed || parsedArgs.noSession) return;
+		const request = Symbol();
+		pendingSessionReads.set(file, request);
+		try {
+			const info = await readSessionInfo(file);
+			if (closed || pendingSessionReads.get(file) !== request) return;
+			history.update(file, info);
+			publishWorkspace();
+		} finally {
+			if (pendingSessionReads.get(file) === request) pendingSessionReads.delete(file);
+		}
+	};
+
+	const refreshCurrentSession = async (): Promise<void> => {
+		if (switching) return;
+		if (parsedArgs.noSession) {
+			publishWorkspace();
+			return;
+		}
 		const sessionId = manager.getSessionId();
+		const file = manager.getSessionFile();
 		try {
 			await manager.flush();
 		} catch (error) {
 			logger.warn("Desktop could not flush the session", { error: errorMessage(error) });
 		}
-		if (!closed && manager.getSessionId() === sessionId) await refreshWorkspace();
+		if (!closed && !switching && manager.getSessionId() === sessionId) {
+			await refreshSession(manager.getSessionFile());
+		} else {
+			await refreshSession(file);
+		}
+	};
+
+	const syncSession = (committedSwitch = false): void => {
+		if (closed) return;
+		const cwd = manager.getCwd();
+		if (cwd !== projectPath) {
+			projectPath = cwd;
+			projectIdentity = resolveEquivalentPath(cwd);
+			branch = "";
+			void refreshBranch();
+		}
+		transcript.hydrate(session.agent.state.messages);
+		binding.setBusy(session.isStreaming);
+		publishWorkspace(committedSwitch);
+		void refreshSession(manager.getSessionFile());
+	};
+
+	const writeSetting = <T>(write: () => Promise<T>): Promise<T> => {
+		const pending = pendingSettings.then(write);
+		pendingSettings = pending.then(
+			() => {},
+			() => {},
+		);
+		return pending;
+	};
+
+	const switchSession = async (action: DesktopAction): Promise<void> => {
+		if (switching) return;
+		switching = true;
+		const previousId = manager.getSessionId();
+		const previousFile = manager.getSessionFile();
+		const isNew = action.kind === "new";
+		const description = isNew ? "start a new session" : "resume the session";
+		let committed = false;
+		try {
+			await runtimeReady.promise;
+			if (closed || desktopClosed.aborted) return;
+			if (session.isDisposed) throw new Error("The agent session has closed.");
+			await pendingSettings;
+			const previousCwd = manager.getCwd();
+			const cwd = isNew && action.value ? await openProjectPath(action.value) : previousCwd;
+			const migrating = normalizePathForComparison(cwd) !== normalizePathForComparison(previousCwd);
+			if (!isNew && parsedArgs.noSession) throw new Error("Saved sessions are disabled by --no-session.");
+			await session.settings.flush();
+			await session.loadDeferredExtensions();
+			if (closed || desktopClosed.aborted) return;
+
+			const warnings: string[] = [];
+			let scopeWarning: string | undefined;
+			const applyCwd = async (target: string): Promise<void> => {
+				scopeWarning = undefined;
+				setLogicalProjectDir(target);
+				scopeWarning = await rescopeSessionToCwd(session, session.settings, target, {
+					restore: target === previousCwd,
+				});
+			};
+			const switched = isNew
+				? await session.newSession(
+						migrating ? { cwd, sessionDir, onCwdChange: applyCwd } : sessionDir ? { sessionDir } : undefined,
+					)
+				: await session.switchSession(action.value, {
+						requireExisting: true,
+						onCwdChange: async target => {
+							await applyCwd(target);
+							return true;
+						},
+						onModelFallback: warning => warnings.push(warning),
+					});
+			if (!switched) {
+				binding.setStatus(isNew ? "New session was cancelled." : "Session switch was cancelled.");
+				return;
+			}
+			if (scopeWarning) warnings.push(scopeWarning);
+			if (!isNew) {
+				const recorded = manager.getRecordedCwd();
+				const current = manager.getCwd();
+				if (recorded && normalizePathForComparison(recorded) !== normalizePathForComparison(current)) {
+					warnings.push(`Session directory ${recorded} is unavailable; continuing in ${current}.`);
+				}
+			}
+			committed = true;
+			syncSession(true);
+			if (warnings.length > 0) binding.setStatus(warnings.join("\n"));
+			else binding.setStatus("");
+		} catch (error) {
+			if (closed) return;
+			const recovery = session.isDisposed ? " Close and reopen the workspace." : "";
+			binding.setStatus(`Could not ${description}: ${errorMessage(error)}${recovery}`);
+		} finally {
+			switching = false;
+			if (!closed) {
+				binding.setSwitching(false);
+				if (!committed) {
+					// A failed scope change leaves the outgoing chat active. A later initialization
+					// failure can occur after the new transcript is committed; show it without
+					// treating the failed action as permission to submit a prompt.
+					if (!session.isDisposed && manager.getSessionId() !== previousId) syncSession();
+					else {
+						binding.setBusy(session.isStreaming);
+						publishWorkspace();
+					}
+				}
+				if (previousFile !== manager.getSessionFile()) void refreshSession(previousFile);
+			}
+		}
 	};
 
 	const stopForClose = (): void => {
@@ -153,10 +291,10 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 				binding.setBusy(false);
 				binding.setStatus("");
 				transcript.hydrate(session.agent.state.messages);
+				void refreshBranch();
 				break;
 			case "turn_end":
-				if (!parsedArgs.noSession) void refreshAfterTurn();
-				else void refreshWorkspace();
+				void refreshCurrentSession();
 				break;
 			case "notice":
 				binding.setStatus(`${event.level}: ${event.message}`);
@@ -184,21 +322,67 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 	const unsubscribe = session.subscribe(onEvent);
 	const unsubscribeName = manager.onSessionNameChanged(() => {
 		publishWorkspace();
-		if (manager.isSessionOnDisk()) void refreshWorkspace();
+		void refreshCurrentSession();
 	});
 
 	const handleAction = async (action: DesktopAction): Promise<void> => {
 		if (closed) return;
+		switch (action.kind) {
+			case "answer":
+			case "cancel":
+			case "edit":
+				dialogs.handle(action);
+				return;
+			case "quit":
+				requestDesktopClose();
+				return;
+			case "new":
+			case "resume":
+				await switchSession(action);
+				return;
+			default:
+				break;
+		}
+		await runtimeReady.promise;
+		if (closed || desktopClosed.aborted || switching) return;
+		if (session.isDisposed && action.kind !== "project-open") {
+			binding.setStatus("Close and reopen the workspace to continue.");
+			return;
+		}
 		try {
 			switch (action.kind) {
-				case "answer":
-				case "cancel":
-				case "edit":
-					dialogs.handle(action);
+				case "project-open": {
+					try {
+						openedProject = await writeSetting(async () => {
+							const cwd = await openProjectPath(action.value);
+							await rememberDesktopProject(settings, cwd);
+							return cwd;
+						});
+						publishWorkspace();
+					} catch (error) {
+						if (!closed) binding.setProjectOpenError(errorMessage(error));
+					}
 					return;
-				case "quit":
-					requestDesktopClose();
+				}
+				case "setting": {
+					binding.setSettingsStatus("");
+					try {
+						await writeSetting(() =>
+							applyDesktopPreference(
+								session.settings,
+								session,
+								modelRegistry,
+								action.value,
+								action.answers.value,
+							),
+						);
+					} catch (error) {
+						if (!closed) binding.setSettingsStatus(errorMessage(error));
+					} finally {
+						publishWorkspace();
+					}
 					return;
+				}
 				case "stop":
 					binding.setStatus("Stopping…");
 					void session.abort({ reason: "user interrupt" }).catch(error => {
@@ -209,24 +393,6 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 					if (session.isStreaming) return;
 					const retried = await session.retry();
 					if (!retried) binding.setStatus("Nothing to retry.");
-					return;
-				}
-				case "new": {
-					const created = await session.newSession();
-					if (!created) {
-						binding.setStatus("New session was cancelled.");
-						return;
-					}
-					await syncSession();
-					return;
-				}
-				case "resume": {
-					const switched = await session.switchSession(action.value);
-					if (!switched) {
-						binding.setStatus("Session switch was cancelled.");
-						return;
-					}
-					await syncSession();
 					return;
 				}
 				case "model": {
@@ -286,8 +452,13 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 	});
 	binding.setBusy(session.agent.state.isStreaming);
 	transcript.hydrate(session.agent.state.messages);
-	await refreshWorkspace();
-	binding.setStatus(options.notices.at(-1) ?? "");
+	publishWorkspace();
+	void refreshBranch();
+	if (!parsedArgs.noSession) {
+		void loadHistory();
+		void refreshSession(manager.getSessionFile());
+	}
+	if (options.notices.length > 0) binding.setStatus(options.notices.join("\n"));
 	notifyDesktopReady();
 
 	try {
@@ -299,17 +470,20 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 				reportRuntimeError: error => binding.setStatus(`Extension error (${error.event}): ${error.error}`),
 				wrapSessionChange: async change => {
 					const result = await change();
-					if (result.cancelled === false) await syncSession();
+					if (result.cancelled === false) syncSession();
 					return result;
 				},
 			});
 		}
+		runtimeReady.resolve();
 		if (desktopClosed.aborted) return;
 		options.startDeferredWork?.();
-		await submitInitialPrompts(session, options, transcript);
+		const canSubmitInitial = () => !switching && manager.getSessionId() === launchSessionId;
+		await submitInitialPrompts(session, options, transcript, canSubmitInitial);
 		await waitForDesktopClose();
 	} finally {
 		closed = true;
+		runtimeReady.resolve();
 		setCfgApprovalHost(null);
 		desktopClosed.removeEventListener("abort", stopForClose);
 		unsubscribe();
@@ -333,17 +507,23 @@ async function submitInitialPrompts(
 	session: AgentSession,
 	options: DesktopModeOptions,
 	transcript: DesktopTranscript,
+	canSubmit: () => boolean,
 ): Promise<void> {
 	const prompts = [...(options.initialMessage ? [options.initialMessage] : []), ...options.messages];
 	for (const [index, prompt] of prompts.entries()) {
-		if (desktopClosed.aborted) return;
+		if (desktopClosed.aborted || !canSubmit()) return;
 		const text = prompt.trim();
 		if (text.length === 0) continue;
 		transcript.addUser(text);
-		await session.prompt(
-			text,
-			index === 0 && options.initialImages?.length ? { images: options.initialImages } : undefined,
-		);
+		try {
+			await session.prompt(
+				text,
+				index === 0 && options.initialImages?.length ? { images: options.initialImages } : undefined,
+			);
+		} catch (error) {
+			if (!desktopClosed.aborted && canSubmit()) throw error;
+			return;
+		}
 	}
 }
 
@@ -354,28 +534,6 @@ async function readBranch(cwd: string): Promise<string> {
 		logger.debug("Desktop could not read the repository branch", { error: errorMessage(error) });
 		return "";
 	}
-}
-
-async function listRecentSessions(cwd: string, parsedArgs: Args, settings: Settings) {
-	try {
-		return await SessionManager.listForPicker(cwd, parsedArgs.sessionDir, undefined, "repo", settings);
-	} catch (error) {
-		logger.warn("Desktop could not list sessions", { error: errorMessage(error) });
-		const sessions: SessionInfo[] = [];
-		return { sessions, complete: Promise.resolve(sessions) };
-	}
-}
-
-function projectSessions(sessions: readonly SessionInfo[]): DesktopSession[] {
-	const today = new Date();
-	today.setHours(0, 0, 0, 0);
-	const yesterday = new Date(today);
-	yesterday.setDate(yesterday.getDate() - 1);
-	return sessions.slice(0, 40).map(info => ({
-		id: info.path,
-		label: info.title?.trim() || info.firstMessage.trim().split("\n", 1)[0].slice(0, 120) || info.id,
-		group: info.modified >= today ? "Today" : info.modified >= yesterday ? "Yesterday" : "Older",
-	}));
 }
 
 function errorMessage(error: unknown): string {

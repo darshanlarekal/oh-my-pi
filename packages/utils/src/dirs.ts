@@ -281,6 +281,11 @@ export function setProjectDir(dir: string): void {
 	projectDir = resolved;
 }
 
+/** Set the project directory for this JS runtime without changing the shared process cwd. */
+export function setLogicalProjectDir(dir: string): void {
+	projectDir = standardizeProjectPath(path.resolve(dir));
+}
+
 /** Reset the cached project directory (test seam). */
 export function __resetProjectDirCacheForTests(): void {
 	projectDir = undefined;

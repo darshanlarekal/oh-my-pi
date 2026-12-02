@@ -158,11 +158,20 @@ describe("runRootCommand — cross-project --resume", () => {
 		setProjectDir(originalProject);
 	});
 
-	/** Runs `omp [...] --resume 019e84ed --print`, stopping once session options are built. */
-	async function resume(settings: Settings, launchArgs: string[] = [], onSession?: (cwd?: string) => void) {
+	/** Stops once session options are built, before either host is started. */
+	async function resume(
+		settings: Settings,
+		launchArgs: string[] = [],
+		onSession?: (cwd?: string) => void,
+		desktop = false,
+	) {
 		const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
-		const rawArgs = [...launchArgs, "--resume", "019e84ed", "--print"];
+		const rawArgs = [...launchArgs, "--resume", "019e84ed", ...(desktop ? [] : ["--print"])];
 		const parsed = parseArgs(rawArgs);
+		if (desktop) {
+			parsed.mode = "desktop";
+			parsed.allowHome = true;
+		}
 		Object.assign(parsed, { noExtensions: true, noSkills: true, noRules: true, noTools: true, noLsp: true });
 		let manager: SessionManager | undefined;
 		try {
@@ -208,6 +217,27 @@ describe("runRootCommand — cross-project --resume", () => {
 		expect([managerCwd, parsed.cwd, sessionOptionsCwd]).toEqual([resumedProject, resumedProject, resumedProject]);
 		expect(preloadedDestinationAtCreation).toBe(true);
 	}, 15_000);
+
+	it("uses the resumed project in the desktop worker without chdir", async () => {
+		const launchCwd = process.cwd();
+		const settings = isolatedSettings();
+		let sessionOptionsCwd: string | undefined;
+		const { managerCwd } = await resume(
+			settings,
+			[],
+			cwd => {
+				sessionOptionsCwd = cwd;
+			},
+			true,
+		);
+		expect([managerCwd, getProjectDir(), sessionOptionsCwd, settings.getCwd()]).toEqual([
+			resumedProject,
+			resumedProject,
+			resumedProject,
+			resumedProject,
+		]);
+		expect(process.cwd()).toBe(launchCwd);
+	});
 
 	it("re-scopes Settings back to the launch project when destination rescope fails", async () => {
 		const settings = isolatedSettings();

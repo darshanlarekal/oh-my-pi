@@ -1,6 +1,5 @@
 use rune::{
-	ChromeInsets, Current, El, HasPopup, Icon, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer,
-	text,
+	ChromeInsets, Current, El, HasPopup, Icon, TextEdit, Tx, col, el, icon, row, spacer, text,
 };
 use rune_kit::Kit;
 use rune_theme_opencode::icons;
@@ -10,7 +9,10 @@ use super::{
 	style::{UI, UI_MED, avatar},
 };
 
-pub(super) const SIDE_W: f32 = 240.0;
+mod project;
+mod sidebar;
+
+pub(super) const SIDE_W: f32 = 272.0;
 const MAX_TABS: usize = 9;
 const TAB_MAX: f32 = 224.0;
 const TAB_MIN: f32 = 92.0;
@@ -35,16 +37,62 @@ pub(super) enum Overlay {
 
 #[derive(Default)]
 pub(super) struct Navigation {
-	pub(super) home:    bool,
-	pub(super) side:    bool,
+	pub(super) home: bool,
 	pub(super) overlay: Option<Overlay>,
-	pub(super) query:   TextEdit,
+	pub(super) query: TextEdit,
+	pub(super) home_project: Option<String>,
+	pub(super) projects_expanded: bool,
+	project_open: Option<project::ProjectOpen>,
+	project_path_input: TextEdit,
+	sidebar: sidebar::Projects,
 }
 
 impl Navigation {
 	pub(super) fn reveal_session(&mut self) {
 		self.home = false;
 		self.overlay = None;
+	}
+
+	pub(super) fn project_dialog_active(&self) -> bool {
+		self.project_open.is_some()
+	}
+
+	pub(super) fn project_opened(&mut self, path: String) {
+		self.project_open = None;
+		self.home = true;
+		self.overlay = None;
+		self.sidebar.reveal(&path);
+		self.home_project = Some(path);
+		self.projects_expanded = false;
+		self.query.replace_text("");
+	}
+
+	pub(super) fn project_open_failed(&mut self, message: &str) {
+		if let Some(open) = &mut self.project_open
+			&& open.fail(message)
+		{
+			self.project_path_input.focused = true;
+		}
+	}
+}
+
+pub(super) fn open_project(s: &mut State, tx: &mut Tx) {
+	project::open(s, tx, None);
+}
+
+pub(super) fn open_project_from(s: &mut State, tx: &mut Tx, trigger: &'static str) {
+	project::open(s, tx, Some(trigger));
+}
+
+pub(super) fn transition_blocked(s: &State) -> bool {
+	s.switching || s.closing || s.dialog.is_some() || s.navigation.project_dialog_active()
+}
+
+pub(super) fn transition_button(item: El, s: &State) -> El {
+	if transition_blocked(s) {
+		item.disabled(true).opacity(0.55)
+	} else {
+		item
 	}
 }
 
@@ -70,11 +118,30 @@ fn toggle_home(s: &mut State, tx: &mut Tx) {
 }
 
 pub(super) fn new_session(s: &mut State, tx: &mut Tx) {
-	s.new_session();
+	if transition_blocked(s) {
+		return;
+	}
+	let project = if s.navigation.home {
+		s.navigation.home_project.clone().unwrap_or_default()
+	} else {
+		String::new()
+	};
+	s.navigation.sidebar.reveal(if project.is_empty() {
+		&s.workspace.project_path
+	} else {
+		&project
+	});
+	s.new_session(&project);
 	tx.focus("composer", tx.by_keys());
 }
 
 pub(super) fn resume(s: &mut State, tx: &mut Tx, id: &str) {
+	if transition_blocked(s) {
+		return;
+	}
+	if let Some(session) = s.workspace.sessions.iter().find(|session| session.id == id) {
+		s.navigation.sidebar.reveal(&session.project_path);
+	}
 	s.select_session(id);
 	tx.focus("composer", tx.by_keys());
 }
@@ -190,13 +257,6 @@ pub(super) fn titlebar(
 								.truncate()
 								.a11y_hidden(),
 						),
-				)
-				.child(spacer())
-				.child(
-					text(tabs(s, MAX_TABS).count().to_string())
-						.font(UI)
-						.color(kit.c.text_muted)
-						.a11y_hidden(),
 				),
 		);
 	}
@@ -208,7 +268,7 @@ pub(super) fn titlebar(
 	let cap = (((strip_width + TAB_GAP) / (TAB_MIN + TAB_GAP)).floor() as usize).clamp(1, MAX_TABS);
 	let shown = tabs(s, cap).count();
 	let tab_width =
-		((strip_width - TAB_GAP * shown.saturating_sub(1) as f32) / shown as f32).min(TAB_MAX);
+		((strip_width - TAB_GAP * shown.saturating_sub(1) as f32) / shown.max(1) as f32).min(TAB_MAX);
 	bar.child(menu_trigger(s, kit))
 		.child(
 			current(icon_button(kit, "home", "Home", &HOME_ICON), s.navigation.home, kit)
@@ -230,7 +290,10 @@ pub(super) fn titlebar(
 				.clip_soft(0.0)
 				.children(tabs(s, cap).map(|tab| tab_view(s, kit, tab).w(tab_width))),
 		)
-		.child(icon_button(kit, "new-session", "New session", &icons::PLUS).on_press_tx(new_session))
+		.child(transition_button(
+			icon_button(kit, "new-session", "New session", &icons::PLUS).on_press_tx(new_session),
+			s,
+		))
 }
 
 pub(super) fn sidebar(s: &State, kit: &Kit, insets: ChromeInsets, top_bar: bool) -> El {
@@ -251,41 +314,7 @@ pub(super) fn sidebar(s: &State, kit: &Kit, insets: ChromeInsets, top_bar: bool)
 				.window_drag()
 				.child(menu_trigger(s, kit))
 		}))
-		.child(side_items(s, kit))
-}
-
-fn side_items(s: &State, kit: &Kit) -> El {
-	col()
-		.role("navigation")
-		.label_static("Sessions")
-		.w_full()
-		.grow(1.0)
-		.min_h(0.0)
-		.gap(3.0)
-		.child(
-			current(action(kit, "side-home", "Home", &HOME_ICON), s.navigation.home, kit)
-				.on_press_tx(toggle_home),
-		)
-		.child(
-			action(kit, "side-search", "Search sessions", &icons::MAGNIFYING_GLASS)
-				.on_press_tx(search),
-		)
-		.child(action(kit, "side-new", "New session", &icons::EDIT).on_press_tx(new_session))
-		.child(
-			col()
-				.key("side-session-list")
-				.w_full()
-				.grow(1.0)
-				.min_h(0.0)
-				.mt(13.0)
-				.scroll(ScrollSpec::default())
-				.child(
-					col()
-						.w_full()
-						.gap(3.0)
-						.children(tabs(s, MAX_TABS).map(|tab| tab_view(s, kit, tab).w_full())),
-				),
-		)
+		.child(sidebar::items(s, kit, false))
 }
 
 fn action(kit: &Kit, key: &str, label: &'static str, glyph: &'static Icon) -> El {
@@ -300,44 +329,54 @@ fn action(kit: &Kit, key: &str, label: &'static str, glyph: &'static Icon) -> El
 }
 
 struct Tab<'a> {
-	id:    &'a str,
-	label: &'a str,
+	id:           &'a str,
+	label:        &'a str,
+	project_path: &'a str,
 }
 
 fn tabs(s: &State, max: usize) -> impl Iterator<Item = Tab<'_>> {
 	let id = s.workspace.active_session_id.as_str();
-	let recent = s.workspace.sessions.iter().take(max);
-	let separate = id.is_empty() || !recent.clone().any(|session| session.id == id);
+	let root = s.workspace.project_path.as_str();
+	let recent = s.workspace.sessions.iter().filter(move |session| {
+		(!root.is_empty() && session.project_path == root) || session.id == id
+	});
+	let separate = id.is_empty() || !recent.clone().take(max).any(|session| session.id == id);
 	recent
 		.take(max - usize::from(separate))
 		.map(move |session| Tab {
-			id:    &session.id,
-			label: if session.id == id {
+			id:           &session.id,
+			label:        if session.id == id {
 				session_label(s)
 			} else {
 				&session.label
 			},
+			project_path: &session.project_path,
 		})
-		.chain(separate.then(|| Tab { id, label: session_label(s) }))
+		.chain(separate.then(|| Tab { id, label: session_label(s), project_path: root }))
 }
 
 fn tab_view(s: &State, kit: &Kit, tab: Tab<'_>) -> El {
 	let active = tab.id == s.workspace.active_session_id;
 	let selected = !s.navigation.home && active;
+	let project = project_label(s, tab.project_path);
 	let mark = if active && s.is_draft() {
 		icon(&icons::PENCIL_LINE, 16.0)
 			.color(kit.c.icon_muted)
 			.a11y_hidden()
 	} else {
-		avatar(kit, project_name(s))
+		avatar(kit, project)
 	};
 	let item = button(kit, format!("tab:{}", tab.id))
 		.h(28.0)
 		.min_w(0.0)
 		.px(8.0)
 		.gap(6.0)
-		.label(tab.label)
-		.help(tab.label)
+		.label(format!("{}, {project}", tab.label))
+		.help(if tab.project_path.is_empty() {
+			tab.label.to_owned()
+		} else {
+			format!("{}\n{}", tab.label, tab.project_path)
+		})
 		.child(mark)
 		.child(
 			text(tab.label)
@@ -353,7 +392,8 @@ fn tab_view(s: &State, kit: &Kit, tab: Tab<'_>) -> El {
 				.a11y_hidden(),
 		);
 	let id = tab.id.to_owned();
-	current(item, selected, kit).on_press_tx(move |s: &mut State, tx| resume(s, tx, &id))
+	transition_button(current(item, selected, kit), s)
+		.on_press_tx(move |s: &mut State, tx| resume(s, tx, &id))
 }
 
 fn session_label(s: &State) -> &str {
@@ -375,7 +415,31 @@ pub(super) fn project_name(s: &State) -> &str {
 	}
 }
 
+pub(super) fn project_label<'a>(s: &'a State, path: &'a str) -> &'a str {
+	if path.is_empty() {
+		return "Unknown project";
+	}
+	if let Some(project) = s
+		.workspace
+		.projects
+		.iter()
+		.find(|project| project.path == path)
+	{
+		return &project.label;
+	}
+	if path == s.workspace.project_path {
+		return project_name(s);
+	}
+	std::path::Path::new(path)
+		.file_name()
+		.and_then(std::ffi::OsStr::to_str)
+		.unwrap_or(path)
+}
+
 pub(super) fn overlay(s: &State, kit: &Kit, insets: ChromeInsets, narrow: bool) -> Option<El> {
+	if let Some(dialog) = project::overlay(s, kit) {
+		return Some(dialog);
+	}
 	match s.navigation.overlay? {
 		Overlay::Menu => Some(menu(s, kit, insets, narrow)),
 		Overlay::Drawer => Some(drawer(s, kit, insets, narrow)),
@@ -389,9 +453,10 @@ fn dismiss(s: &mut State, tx: &mut Tx, trigger: &'static str) {
 
 fn menu(s: &State, kit: &Kit, insets: ChromeInsets, narrow: bool) -> El {
 	let trigger = if narrow { DRAWER_TRIGGER } else { APP_MENU };
-	let sidebar_header = s.navigation.side && !narrow && insets.trailing == 0.0;
-	let choose = |side, key, label| {
-		let selected = s.navigation.side == side;
+	let layout = s.workspace.preferences.tab_layout.as_str();
+	let sidebar_header = layout != "top" && !narrow && insets.trailing == 0.0;
+	let choose = |value: &'static str, key, label| {
+		let selected = layout == value;
 		button(kit, key)
 			.role("menuitemradio")
 			.checked(selected)
@@ -410,7 +475,7 @@ fn menu(s: &State, kit: &Kit, insets: ChromeInsets, narrow: bool) -> El {
 			)
 			.child(text(label).font(UI).color(kit.c.text_base))
 			.on_press_tx(move |s: &mut State, tx| {
-				s.navigation.side = side;
+				s.change_setting("tabLayout", value);
 				s.navigation.overlay = None;
 				tx.focus_when_shown(trigger, tx.by_keys());
 			})
@@ -431,9 +496,21 @@ fn menu(s: &State, kit: &Kit, insets: ChromeInsets, narrow: bool) -> El {
 		.fill(kit.c.bg_base)
 		.border(1.0, kit.c.border_base)
 		.modal_tx(true, move |s: &mut State, tx| dismiss(s, tx, trigger))
-		.child(choose(false, "layout-top", "Top tabs"))
-		.child(choose(true, "layout-side", "Side tabs"))
+		.child(transition_button(
+			action(kit, "menu-open-project", "Open project…", &icons::FOLDER_ADD_LEFT)
+				.role("menuitem")
+				.on_press_tx(move |s: &mut State, tx| open_project_from(s, tx, trigger)),
+			s,
+		))
+		.child(
+			action(kit, "menu-settings", "Settings", &icons::SETTINGS_GEAR)
+				.role("menuitem")
+				.on_press_tx(move |s: &mut State, tx| s.open_settings_from(trigger, tx)),
+		)
 		.child(el().h(1.0).w_full().my(3.0).fill(kit.c.border_muted))
+		.child(choose("top", "layout-top", "Top tabs"))
+		.child(choose("side", "layout-side", "Side tabs"))
+		.child(choose("inbox", "layout-inbox", "Inbox"))
 		.child(
 			action(kit, "quit", "Close window", &icons::CLOSE)
 				.role("menuitem")
@@ -471,7 +548,7 @@ fn drawer(s: &State, kit: &Kit, insets: ChromeInsets, narrow: bool) -> El {
 						.on_press_tx(move |s: &mut State, tx| dismiss(s, tx, trigger)),
 				),
 		)
-		.child(side_items(s, kit))
+		.child(sidebar::items(s, kit, true))
 		.child(action(kit, "drawer-quit", "Close window", &icons::CLOSE).on_press_tx(
 			move |s: &mut State, tx| {
 				dismiss(s, tx, trigger);

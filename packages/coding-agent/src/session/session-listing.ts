@@ -12,7 +12,7 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { parseJsonlLenient } from "@oh-my-pi/pi-utils/stream";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
-import { parseSessionOrigin, type SessionOrigin } from "./session-entries";
+import { parseSessionOrigin, recordedSessionCwd, type SessionOrigin } from "./session-entries";
 import { visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDirAsync } from "./session-paths";
 import { FileSessionStorage, type SessionStorage, type SessionStorageStat } from "./session-storage";
@@ -418,7 +418,7 @@ function sessionListHeaderFromRecord(
 	return {
 		type: "session",
 		id: record.id,
-		cwd: typeof record.cwd === "string" ? record.cwd : undefined,
+		cwd: recordedSessionCwd(record.cwd),
 		origin: parseSessionOrigin(record.origin),
 		title:
 			titleOverride === null
@@ -689,7 +689,7 @@ async function collectSessionsFromFiles(
 }
 
 /** Newest `modified` first; ties break on `created`, then path, so every listing orders alike. */
-function compareNewestFirst(a: SessionInfo, b: SessionInfo): number {
+export function compareNewestFirst(a: SessionInfo, b: SessionInfo): number {
 	return (
 		b.modified.getTime() - a.modified.getTime() ||
 		b.created.getTime() - a.created.getTime() ||
@@ -913,14 +913,15 @@ export async function listAllSessionsForPicker(
 	storage: SessionStorage,
 	pinnedIds: ReadonlySet<string>,
 	sessionsRoot: string = getSessionsDir(),
+	additionalSessionDir?: string,
 ): Promise<PickerListing> {
-	let files: string[];
-	try {
-		files = await scanBucketFiles(sessionsRoot, "*.jsonl");
-	} catch {
-		return settledListing([]);
-	}
-	return pickerListing(files, storage, pinnedIds, true);
+	const globalFiles = scanBucketFiles(sessionsRoot, "*.jsonl").catch(() => []);
+	if (!additionalSessionDir) return pickerListing(await globalFiles, storage, pinnedIds, true);
+	const [global, explicit] = await Promise.all([
+		globalFiles,
+		listSessionDirFiles(additionalSessionDir, storage).catch(() => []),
+	]);
+	return pickerListing([...new Set([...global, ...explicit])], storage, pinnedIds, true);
 }
 
 function settledListing(sessions: SessionInfo[]): PickerListing {

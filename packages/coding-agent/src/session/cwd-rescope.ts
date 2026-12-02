@@ -1,5 +1,6 @@
+import * as os from "node:os";
 import type { Settings } from "../config/settings";
-import { clearClaudePluginRootsCache } from "../discovery/helpers";
+import { clearClaudePluginRootsCache, preloadPluginRoots } from "../discovery/helpers";
 import { memoryBeforeCwdMove, rebindMemoryBackendForCwd } from "../hindsight/backend";
 import { discoverTitleSystemPromptFile, resolvePromptInput } from "../system-prompt";
 import type { AgentSession } from "./agent-session";
@@ -15,7 +16,7 @@ export interface CwdRescopeOptions {
 }
 
 /**
- * Re-scope everything `session` derived from its working directory after the process moved to
+ * Re-scope everything `session` derived from its working directory after the host moves to
  * `cwd` (`/move`, resuming a session from another project); the session manager's cwd MUST
  * already be `cwd`. Covers project settings and memory, plugin roots, the title prompt, task
  * agents, extensions, custom tools and owned MCP servers, then skills and slash commands, whose
@@ -44,6 +45,7 @@ export async function rescopeSessionToCwd(
 		memoryWarning = await rebindMemoryBackendForCwd(session, memoryBefore);
 	}
 	clearClaudePluginRootsCache();
+	await preloadPluginRoots(os.homedir(), cwd);
 	session.setTitleSystemPrompt(await resolvePromptInput(discoverTitleSystemPromptFile(cwd), "title system prompt"));
 	await session.refreshProjectScope();
 	await session.refreshSkillsAndCommands();

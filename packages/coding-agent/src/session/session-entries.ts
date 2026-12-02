@@ -11,6 +11,7 @@ import type {
 	TextContent,
 	Usage,
 } from "@oh-my-pi/pi-ai";
+import { isFullyQualifiedPath } from "@oh-my-pi/pi-utils/path";
 import type { AiuTotals } from "./aiu-billing";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -68,6 +69,11 @@ export type SessionOrigin = "chrome";
 /** `value` as a {@link SessionOrigin}; anything else (absent, unknown client) is the terminal's. */
 export function parseSessionOrigin(value: unknown): SessionOrigin | undefined {
 	return value === "chrome" ? value : undefined;
+}
+
+/** Old or malformed transcripts may have no usable project location. Never resolve one against the host cwd. */
+export function recordedSessionCwd(value: unknown): string | undefined {
+	return typeof value === "string" && !value.includes("\0") && isFullyQualifiedPath(value) ? value : undefined;
 }
 
 export interface SessionHeader {
@@ -133,6 +139,8 @@ export interface NewSessionOptions {
 	drop?: boolean;
 	/** Additional workspace directories to seed on the new session. */
 	additionalDirectories?: string[];
+	/** Working directory for this new transcript, without moving the previous one. */
+	cwd?: string;
 	/** Directory for the new session file (and later `/new` sessions); defaults to the current session directory. */
 	sessionDir?: string;
 }

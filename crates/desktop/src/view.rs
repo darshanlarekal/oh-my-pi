@@ -6,13 +6,14 @@ mod dialogs;
 mod home;
 mod navigation;
 mod picker;
+mod settings;
 mod style;
 mod timeline;
 
-use std::collections::HashSet;
+use std::{collections::HashSet, mem};
 
 use napi::threadsafe_function::ThreadsafeFunctionCallMode;
-use rune::{AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, col, row};
+use rune::{AppSpec, ColorScheme, Cx, El, Key, KeyEvent, TextEdit, Tx, col, row};
 use rune_kit::Kit;
 use serde_json::json;
 
@@ -66,47 +67,57 @@ impl FieldEdit {
 /// Window state. The first block is the worker-facing snapshot; the rest is
 /// local interaction state the worker never sees.
 pub(crate) struct State {
-	workspace:          DesktopWorkspace,
-	pub(crate) rows:    Vec<DesktopRow>,
-	pub(crate) busy:    bool,
-	pub(crate) dialog:  Option<DesktopDialog>,
-	pub(crate) status:  String,
-	pub(crate) emitter: Emitter,
-	composer:           TextEdit,
-	picker:             Option<composer::Picker>,
-	picker_query:       TextEdit,
-	picker_index:       usize,
-	expanded_tools:     HashSet<String>,
-	editors:            Vec<FieldEdit>,
-	dialog_id:          String,
-	dialog_error:       String,
-	navigation:         navigation::Navigation,
-	workspace_seen:     bool,
-	pending_focus:      Option<&'static str>,
-	closing:            bool,
+	workspace:             DesktopWorkspace,
+	pub(crate) rows:       Vec<DesktopRow>,
+	pub(crate) busy:       bool,
+	pub(crate) dialog:     Option<DesktopDialog>,
+	pub(crate) status:     String,
+	pub(crate) emitter:    Emitter,
+	composer:              TextEdit,
+	picker:                Option<composer::Picker>,
+	picker_query:          TextEdit,
+	picker_index:          usize,
+	expanded_tools:        HashSet<String>,
+	editors:               Vec<FieldEdit>,
+	dialog_id:             String,
+	dialog_error:          String,
+	navigation:            navigation::Navigation,
+	settings:              Option<settings::Screen>,
+	settings_status:       String,
+	settings_return_focus: &'static str,
+	switching:             bool,
+	pending_scheme:        Option<ColorScheme>,
+	workspace_seen:        bool,
+	pending_focus:         Option<&'static str>,
+	closing:               bool,
 }
 
 impl Default for State {
 	fn default() -> Self {
 		State {
-			workspace:      DesktopWorkspace::default(),
-			rows:           Vec::new(),
-			busy:           false,
-			dialog:         None,
-			status:         String::new(),
-			emitter:        Emitter::default(),
-			composer:       TextEdit::new(""),
-			picker:         None,
-			picker_query:   TextEdit::new(""),
-			picker_index:   0,
-			expanded_tools: HashSet::new(),
-			editors:        Vec::new(),
-			dialog_id:      String::new(),
-			dialog_error:   String::new(),
-			navigation:     navigation::Navigation::default(),
-			workspace_seen: false,
-			pending_focus:  Some("composer"),
-			closing:        false,
+			workspace:             DesktopWorkspace::default(),
+			rows:                  Vec::new(),
+			busy:                  false,
+			dialog:                None,
+			status:                String::new(),
+			emitter:               Emitter::default(),
+			composer:              TextEdit::new(""),
+			picker:                None,
+			picker_query:          TextEdit::new(""),
+			picker_index:          0,
+			expanded_tools:        HashSet::new(),
+			editors:               Vec::new(),
+			dialog_id:             String::new(),
+			dialog_error:          String::new(),
+			navigation:            navigation::Navigation::default(),
+			settings:              None,
+			settings_status:       String::new(),
+			settings_return_focus: "composer",
+			switching:             false,
+			pending_scheme:        None,
+			workspace_seen:        false,
+			pending_focus:         Some("composer"),
+			closing:               false,
 		}
 	}
 }
@@ -115,16 +126,33 @@ impl State {
 	pub(crate) fn apply(&mut self, command: Command) {
 		let focused_layout = self.composer.focused.then(|| self.is_draft());
 		match command {
-			Command::Workspace(workspace) => {
-				if self.workspace.active_session_id != workspace.active_session_id {
+			Command::Workspace(mut workspace) => {
+				if workspace.session_switched {
+					self.composer.replace_text("");
+					self.expanded_tools.clear();
+				} else if self.workspace.active_session_id != workspace.active_session_id {
 					self.expanded_tools.clear();
 				}
 				if !self.workspace_seen && workspace.start_on_home && self.dialog.is_none() {
 					self.navigation.home = true;
 					self.pending_focus = Some(home::SEARCH);
 				}
+				if self.workspace.preferences.color_scheme != workspace.preferences.color_scheme {
+					self.pending_scheme = Some(color_scheme(&workspace.preferences.color_scheme));
+				}
+				if !workspace.opened_project.is_empty() {
+					self.settings = None;
+					self
+						.navigation
+						.project_opened(mem::take(&mut workspace.opened_project));
+					if self.dialog.is_some() {
+						self.navigation.reveal_session();
+					} else {
+						self.pending_focus = Some(home::SEARCH);
+					}
+				}
 				self.workspace_seen = true;
-				self.workspace = workspace;
+				self.workspace = *workspace;
 			},
 			Command::Rows(rows) => {
 				if rows.is_empty() {
@@ -142,6 +170,9 @@ impl State {
 				}
 			},
 			Command::Busy(busy) => self.busy = busy,
+			Command::Switching(switching) => self.switching = switching,
+			Command::ProjectOpenError(message) => self.navigation.project_open_failed(&message),
+			Command::SettingsStatus(message) => self.settings_status = message,
 			Command::Dialog(dialog) => self.set_dialog(dialog),
 			Command::Status(status) => self.status = status,
 			Command::RequestClose => self.request_close(),
@@ -150,6 +181,7 @@ impl State {
 		}
 		if focused_layout.is_some_and(|draft| draft != self.is_draft())
 			&& !self.navigation.home
+			&& self.settings.is_none()
 			&& self.dialog.is_none()
 			&& self.picker.is_none()
 			&& self.navigation.overlay.is_none()
@@ -169,6 +201,7 @@ impl State {
 					self.dialog_error.clear();
 					self.pending_focus = Some("dialog-initial");
 				}
+				self.settings = None;
 				self.navigation.reveal_session();
 				self.picker = None;
 				self.dialog = Some(next);
@@ -198,7 +231,7 @@ impl State {
 
 	fn send(&mut self) {
 		let prompt = self.composer.text.trim();
-		if prompt.is_empty() || self.workspace.model_id.is_empty() || self.closing {
+		if prompt.is_empty() || self.workspace.model_id.is_empty() || self.closing || self.switching {
 			return;
 		}
 		let prompt = prompt.to_owned();
@@ -221,17 +254,51 @@ impl State {
 	}
 
 	fn select_session(&mut self, id: &str) {
+		if self.closing || self.switching || self.dialog.is_some() {
+			return;
+		}
+		self.settings = None;
 		self.navigation.reveal_session();
 		self.picker = None;
 		if id != self.workspace.active_session_id {
+			self.switching = true;
 			self.emit("resume", id, Vec::new());
 		}
 	}
 
-	fn new_session(&mut self) {
+	fn new_session(&mut self, project: &str) {
+		if self.closing || self.switching || self.dialog.is_some() {
+			return;
+		}
+		self.settings = None;
 		self.navigation.reveal_session();
 		self.picker = None;
-		self.emit_simple("new");
+		self.switching = true;
+		self.emit("new", project, Vec::new());
+	}
+
+	fn open_settings_from(&mut self, source: &'static str, tx: &mut Tx) {
+		if self.dialog.is_some() || self.closing || self.switching {
+			return;
+		}
+		self.navigation.overlay = None;
+		self.picker = None;
+		self.settings_status.clear();
+		self.settings_return_focus = source;
+		self.settings = Some(settings::Screen::default());
+		tx.focus_when_shown(settings::FOCUS, tx.by_keys());
+	}
+
+	fn close_settings(&mut self, tx: &mut Tx) {
+		self.settings = None;
+		tx.focus_when_shown(self.settings_return_focus, tx.by_keys());
+	}
+
+	fn change_setting(&self, key: &str, value: &str) {
+		self.emit("setting", key, vec![DesktopAnswer {
+			id:    "value".to_owned(),
+			value: value.to_owned(),
+		}]);
 	}
 
 	fn is_draft(&self) -> bool {
@@ -382,25 +449,55 @@ pub(crate) fn spec() -> AppSpec<State> {
 		min_size: Some((720.0, 560.0)),
 		fonts: rune_theme_opencode::FONTS,
 		families: rune_theme_opencode::FAMILIES,
-		poll: Some(apply_focus),
+		poll: Some(apply_window_requests),
 		on_key: Some(shortcut),
 		..AppSpec::new("oh-my-pi", (1280.0, 800.0), State::default, view)
 	}
 }
 
-fn apply_focus(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
+fn color_scheme(value: &str) -> ColorScheme {
+	match value {
+		"light" => ColorScheme::Light,
+		"dark" => ColorScheme::Dark,
+		_ => ColorScheme::System,
+	}
+}
+
+fn apply_window_requests(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
 	if let Some(key) = s.pending_focus.take() {
 		tx.focus_when_shown(key, true);
+	}
+	if let Some(scheme) = s.pending_scheme.take() {
+		tx.set_color_scheme(scheme);
 	}
 	false
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-	let kit = rune_theme_opencode::kit(cx.system_dark());
+	let dark = match color_scheme(&s.workspace.preferences.color_scheme) {
+		ColorScheme::Light => false,
+		ColorScheme::Dark => true,
+		_ => cx.system_dark(),
+	};
+	let kit = rune_theme_opencode::kit(dark);
 	let (width, height) = cx.window_size();
 	let insets = cx.chrome_insets();
+	let mut layer = Vec::new();
+	if let Some(screen) = &s.settings {
+		let page = col()
+			.key("settings-window")
+			.role("main")
+			.w_full()
+			.h_full()
+			.fill(kit.c.bg_base)
+			.pt(insets.top)
+			.children((insets.height > 0.0).then(|| row().h(insets.height).w_full().window_drag()))
+			.child(settings::view(s, screen, kit, width));
+		layer.extend(navigation::overlay(s, kit, insets, width < NARROW_W));
+		return rune_kit::root(page, layer);
+	}
 	let narrow = width < NARROW_W;
-	let side = s.navigation.side && !narrow;
+	let side = s.workspace.preferences.tab_layout != "top" && !narrow;
 	let top_bar = !side || insets.trailing > 0.0;
 	let side_width = if side { navigation::SIDE_W } else { 0.0 };
 	let horizontal_inset = if narrow { 0.0 } else { PANEL_INSET };
@@ -408,7 +505,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 	let panel_width = (width - side_width - 2.0 * horizontal_inset).max(0.0);
 	let panel_height = (height - insets.top - top - PANEL_INSET).max(0.0);
 
-	let mut layer = Vec::new();
 	let content = if s.navigation.home {
 		home::view(s, kit, panel_width)
 	} else if s.is_draft() {
@@ -472,12 +568,36 @@ fn shortcut(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 	if s.dialog.is_some() || s.picker.is_some() || s.navigation.overlay.is_some() {
 		return false;
 	}
+	if s.navigation.project_dialog_active() {
+		return false;
+	}
+	if tx.key_repeat() {
+		return false;
+	}
 	match event.key {
+		Key::Command(',') => {
+			if s.settings.is_some() {
+				s.close_settings(tx);
+			} else {
+				let source = if s.navigation.home {
+					home::SEARCH
+				} else {
+					"composer"
+				};
+				s.open_settings_from(source, tx);
+			}
+		},
+		Key::Escape if s.settings.is_some() => s.close_settings(tx),
+		Key::Command('o') => navigation::open_project(s, tx),
 		Key::Command('l') => {
+			s.settings = None;
 			s.navigation.reveal_session();
 			tx.focus("composer", true);
 		},
-		Key::Command('k') => navigation::search(s, tx),
+		Key::Command('k') => {
+			s.settings = None;
+			navigation::search(s, tx);
+		},
 		Key::Command('n') => navigation::new_session(s, tx),
 		_ => return false,
 	}
@@ -607,11 +727,11 @@ mod tests {
 	#[test]
 	fn an_empty_session_with_saved_metadata_still_opens_the_draft() {
 		let mut state = State::default();
-		state.apply(Command::Workspace(DesktopWorkspace {
+		state.apply(Command::Workspace(Box::new(DesktopWorkspace {
 			active_session_id: "saved-draft".into(),
 			title: "New session".into(),
 			..DesktopWorkspace::default()
-		}));
+		})));
 		let mut rt = Runtime::new(state, view, (720.0, 600.0), Env::new(true, 1.0));
 		rt.frame(0.0);
 		assert!(rt.find("draft").is_some());
@@ -689,15 +809,15 @@ mod tests {
 	#[test]
 	fn questions_accept_keyboard_input_and_return_focus_to_the_composer() {
 		let mut state = dialog_state();
-		state.apply(Command::Workspace(DesktopWorkspace {
+		state.apply(Command::Workspace(Box::new(DesktopWorkspace {
 			active_session_id: "current".into(),
 			..DesktopWorkspace::default()
-		}));
+		})));
 		state.navigation.home = true;
 		state.navigation.overlay = Some(navigation::Overlay::Drawer);
 		state.set_dialog(state.dialog.clone());
 		let mut rt = Runtime::new(state, view, (720.0, 700.0), Env::new(true, 1.0));
-		rt.poll = Some(apply_focus);
+		rt.poll = Some(apply_window_requests);
 		rt.frame(0.0);
 		rt.key(KeyEvent { key: Key::Text("main".into()), mods: rune::Mods::default() });
 		rt.frame(0.0);
@@ -722,25 +842,32 @@ mod tests {
 		let mut state = State::default();
 		let workspace = DesktopWorkspace {
 			project_name: "omp".into(),
+			project_path: "/work/omp".into(),
+			preferences: crate::DesktopPreferences {
+				tab_layout: "top".into(),
+				..crate::DesktopPreferences::default()
+			},
 			active_session_id: "active".into(),
 			start_on_home: true,
 			sessions: vec![
 				crate::DesktopSession {
-					id:    "active".into(),
-					label: "Investigate startup".into(),
-					group: "Today".into(),
+					id:           "active".into(),
+					label:        "Investigate startup".into(),
+					group:        "Today".into(),
+					project_path: "/work/omp".into(),
 				},
 				crate::DesktopSession {
-					id:    "older".into(),
-					label: "Fix tests".into(),
-					group: "Yesterday".into(),
+					id:           "older".into(),
+					label:        "Fix tests".into(),
+					group:        "Yesterday".into(),
+					project_path: "/work/foreign".into(),
 				},
 			],
 			..DesktopWorkspace::default()
 		};
-		state.apply(Command::Workspace(workspace.clone()));
+		state.apply(Command::Workspace(Box::new(workspace.clone())));
 		let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
-		rt.poll = Some(apply_focus);
+		rt.poll = Some(apply_window_requests);
 		rt.frame(0.0);
 		assert!(rt.find("home-session:active").is_some());
 		assert!(rt.find("home-session:older").is_some());
@@ -754,8 +881,73 @@ mod tests {
 		rt.pointer_down(x, y);
 		rt.pointer_up(x, y);
 		rt.frame(0.0);
-		rt.state.apply(Command::Workspace(workspace));
+		rt.state.apply(Command::Workspace(Box::new(workspace)));
 		assert!(!rt.state.navigation.home, "only the first workspace snapshot selects Home");
 		assert_eq!(rt.state.workspace.active_session_id, "active");
+	}
+
+	#[test]
+	fn a_switch_clears_the_draft_only_when_the_worker_commits_it() {
+		let mut state = State::default();
+		state.composer.replace_text("not yet sent");
+		state.new_session("");
+		state.apply(Command::Workspace(Box::default()));
+		state.apply(Command::Switching(false));
+		assert_eq!(state.composer.text, "not yet sent", "cancelling a switch preserves the draft");
+
+		state.new_session("");
+		state.apply(Command::Workspace(Box::new(DesktopWorkspace {
+			session_switched: true,
+			..DesktopWorkspace::default()
+		})));
+		assert!(
+			state.composer.text.is_empty(),
+			"an unsaved session also starts with a clean composer"
+		);
+	}
+
+	#[test]
+	fn settings_keeps_save_feedback_and_returns_to_the_filtered_home() {
+		let mut state = State::default();
+		state.apply(Command::Workspace(Box::new(DesktopWorkspace {
+			start_on_home: true,
+			..DesktopWorkspace::default()
+		})));
+		state.navigation.query.replace_text("Unsent search");
+		let mut rt = Runtime::new(state, view, (720.0, 600.0), Env::new(true, 1.0));
+		rt.poll = Some(apply_window_requests);
+		rt.frame(0.0);
+		let (x, y) = rt.find("home-settings").expect("Settings on Home");
+		rt.pointer_down(x, y);
+		rt.pointer_up(x, y);
+		rt.frame(0.0);
+		assert!(rt.find("settings-search").is_some());
+		assert!(rt.find(home::SEARCH).is_none());
+		assert!(rt.find("settings-layout-top").is_some());
+		assert!(rt.find("settings-layout-side").is_some());
+		assert!(rt.find("settings-layout-inbox").is_some());
+
+		rt.update(|s, _| {
+			s.apply(Command::SettingsStatus("This setting is overridden by project config.".into()));
+			s.apply(Command::Status("1 message queued".into()));
+		});
+		rt.frame(0.0);
+		assert!(
+			rt.elements()
+				.iter()
+				.any(|e| e.text.as_deref() == Some("This setting is overridden by project config."))
+		);
+
+		let (x, y) = rt.find("settings-back").expect("Back to app");
+		rt.pointer_down(x, y);
+		rt.pointer_up(x, y);
+		rt.frame(0.0);
+		assert!(rt.find(home::SEARCH).is_some());
+		assert_eq!(rt.state.navigation.query.text, "Unsent search");
+		assert!(
+			rt.elements()
+				.iter()
+				.any(|e| e.focused && e.key.as_deref() == Some("home-settings"))
+		);
 	}
 }

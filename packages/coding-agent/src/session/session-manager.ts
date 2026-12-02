@@ -80,6 +80,7 @@ import {
 	lastSelfSelectedLeafId,
 	type NewSessionOptions,
 	parseSessionOrigin,
+	recordedSessionCwd,
 	type ResetBoundaryEntry,
 	type ServiceTierChangeEntry,
 	sessionEntryLeafId,
@@ -2697,8 +2698,8 @@ export class SessionManager {
 		}
 	}
 	/** Switch to a different session file (resume / branch). */
-	async setSessionFile(sessionFile: string): Promise<void> {
-		await this.#setSessionFile(sessionFile);
+	async setSessionFile(sessionFile: string, options?: { throwIfMissing?: boolean }): Promise<void> {
+		await this.#setSessionFile(sessionFile, undefined, options);
 	}
 
 	async #setSessionFile(
@@ -2761,7 +2762,8 @@ export class SessionManager {
 		// (extension UI, RPC) would otherwise track a directory the process
 		// cannot enter. Keep the current cwd so the session stays where the
 		// user already is.
-		const headerCwd = header.cwd ? path.resolve(header.cwd) : undefined;
+		const recordedCwd = recordedSessionCwd(header.cwd);
+		const headerCwd = recordedCwd === undefined ? undefined : path.resolve(recordedCwd);
 		if (headerCwd && headerCwd !== path.resolve(this.#cwd) && (await directoryIsEnterable(headerCwd))) {
 			this.#cwd = headerCwd;
 			this.#sessionDir = path.dirname(resolvedSessionFile);
@@ -2803,12 +2805,45 @@ export class SessionManager {
 	 * Materializing the successor there would only leave a zero-turn stub
 	 * behind when the user quits, so it keeps the ordinary lazy gate and writes
 	 * once it has content.
+	 *
+	 * For a different cwd, `prepare` may rescope the runtime against the staged
+	 * transcript before its header is saved. A failure restores the old manager.
 	 */
-	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
+	async newSession(options?: NewSessionOptions, prepare?: () => Promise<void>): Promise<string | undefined> {
 		await this.#drainAndCloseWriter();
-		const sessionFile = this.#resetToNewSession(options);
-		if (options?.drop !== true) await this.ensureOnDisk();
-		return sessionFile;
+		const cwd = options?.cwd && path.resolve(options.cwd);
+		if (!cwd || cwd === path.resolve(this.#cwd)) {
+			const sessionFile = this.#resetToNewSession(options);
+			if (options?.drop !== true) await this.ensureOnDisk();
+			return sessionFile;
+		}
+
+		if (!(await directoryIsEnterable(cwd))) {
+			throw new Error(`Project directory ${cwd} is missing or cannot be entered.`);
+		}
+		const dir = this.#persist
+			? path.resolve(
+					options?.sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd, undefined, this.#storage)),
+				)
+			: this.#sessionDir;
+		if (this.#persist) this.#storage.ensureDirSync(dir);
+		const previous = this.captureState();
+		try {
+			this.#cwd = cwd;
+			this.#sessionDir = dir;
+			this.#fallbackRuntimeOnly = false;
+			const sessionFile = this.#resetToNewSession({ ...options, sessionDir: undefined });
+			await prepare?.();
+			if (options?.drop !== true) await this.ensureOnDisk();
+			return sessionFile;
+		} catch (error) {
+			if (this.#sessionClaim && this.#sessionClaim.sessionId !== previous.sessionId) {
+				this.#sessionClaim.release?.();
+				this.#sessionClaim = undefined;
+			}
+			this.restoreState(previous);
+			throw error;
+		}
 	}
 
 	/** Delete a session file and its artifact directory. ENOENT is treated as success. */
@@ -3415,7 +3450,7 @@ export class SessionManager {
 
 	/** Recorded cwd from the session header (original project), may differ from runtime {@link getCwd} when fallback retained launch cwd. */
 	getRecordedCwd(): string | undefined {
-		return this.#header?.cwd;
+		return recordedSessionCwd(this.#header?.cwd);
 	}
 
 	setCwdWithoutRelocation(newCwd: string): void {
@@ -3431,7 +3466,7 @@ export class SessionManager {
 		}
 	}
 	adoptRecordedCwd(): void {
-		const recordedCwd = this.#header.cwd;
+		const recordedCwd = this.getRecordedCwd();
 		if (!recordedCwd) return;
 		this.#cwd = path.resolve(recordedCwd);
 		if (this.#sessionFile) this.#sessionDir = path.dirname(this.#sessionFile);
@@ -4793,7 +4828,7 @@ export class SessionManager {
 		// interactive mode runs next — fail, so fall back to the launch cwd and
 		// anchor /new and /branch there too, keeping the resumed session where
 		// the user already is.
-		const recordedCwd = header?.cwd;
+		const recordedCwd = recordedSessionCwd(header?.cwd);
 		const recordedCwdUsable = !!recordedCwd && (await directoryIsEnterable(recordedCwd));
 		const cwd = recordedCwdUsable ? recordedCwd : (options?.initialCwd ?? getProjectDir());
 		const dir =
@@ -5122,8 +5157,11 @@ export class SessionManager {
 	}
 
 	/** Picker-facing cross-project listing, same rules and passes as {@link listForPicker}. */
-	static async listAllForPicker(storage: SessionStorage = new FileSessionStorage()): Promise<PickerListing> {
-		return listAllSessionsForPicker(storage, await loadPinnedSessionIds());
+	static async listAllForPicker(
+		storage: SessionStorage = new FileSessionStorage(),
+		additionalSessionDir?: string,
+	): Promise<PickerListing> {
+		return listAllSessionsForPicker(storage, await loadPinnedSessionIds(), undefined, additionalSessionDir);
 	}
 }
 

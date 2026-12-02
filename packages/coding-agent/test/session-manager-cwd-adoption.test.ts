@@ -45,13 +45,13 @@ async function writeOrphanedSession(store: string): Promise<string> {
 	return file;
 }
 
-/** A session whose header predates the cwd field. */
-async function writeLegacySession(): Promise<string> {
+/** A session without a usable cwd field. */
+async function writeLegacySession(cwd: unknown = ""): Promise<string> {
 	const project = makeTempDir();
 	const file = await writeSession(project, path.join(project, "sessions"));
 	const lines = (await Bun.file(file).text()).split("\n").filter(Boolean);
 	const headerIndex = lines.findIndex(line => line.startsWith('{"type":"session"'));
-	lines[headerIndex] = JSON.stringify({ ...JSON.parse(lines[headerIndex]), cwd: "" });
+	lines[headerIndex] = JSON.stringify({ ...JSON.parse(lines[headerIndex]), cwd });
 	await Bun.write(file, `${lines.join("\n")}\n`);
 	return file;
 }
@@ -78,7 +78,9 @@ describe("SessionManager cwd adoption on resume", () => {
 	});
 
 	it.each([
-		["the resumed legacy session has no recorded cwd", writeLegacySession],
+		["the resumed legacy session has no recorded cwd", () => writeLegacySession()],
+		["the resumed session's cwd is relative", () => writeLegacySession(".")],
+		["the resumed session's cwd is not a string", () => writeLegacySession({ path: "." })],
 		// Adopting a missing cwd would make the follow-up setProjectDir chdir throw.
 		["the resumed session's project directory is gone", () => writeOrphanedSession(makeTempDir())],
 	])("keeps the launch cwd and session directory when %s", async (_, writeTarget) => {

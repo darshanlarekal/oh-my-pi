@@ -13405,12 +13405,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @param options - Optional initial messages and parent session path
 	 * @returns true if completed, false if cancelled by hook
 	 */
-	async newSession(options?: NewSessionOptions): Promise<boolean> {
+	async newSession(
+		options?: NewSessionOptions & {
+			/** Apply host project scope after the manager adopts the new cwd; called in reverse on rollback. */
+			onCwdChange?: (cwd: string, previousCwd: string) => Promise<void>;
+		},
+	): Promise<boolean> {
 		const queued = this.#enterSessionTransition(() => this.newSession(options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
 		this.#assertVibeSessionTransitionAllowed("start a new session");
 		const previousSessionFile = this.sessionFile;
+		const previousCwd = this.sessionManager.getCwd();
+		const nextCwd = options?.cwd ? path.resolve(options.cwd) : previousCwd;
+		const changingCwd = nextCwd !== path.resolve(previousCwd);
+		const onCwdChange = options?.onCwdChange;
+		if (changingCwd && (!onCwdChange || options?.drop)) {
+			throw new Error(
+				"Starting a session in another project requires a workspace change without dropping the current session.",
+			);
+		}
 
 		// Emit session_before_switch event with reason "new" (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
@@ -13432,15 +13446,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#bash.flushPending();
 		this.#flushExcludedRows();
 		const bashTransition = this.#bash.beginSessionTransition({ persistDetached: options?.drop !== true });
+		const resetAgent = (): void => {
+			this.#releaseQueuedTtsrReservations();
+			this.agent.reset();
+			this.#prunedTerminalFailure = undefined;
+			this.tokenRate.reset();
+		};
 		let sessionTransitioned = false;
 		try {
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
-				this.#releaseQueuedTtsrReservations();
-				this.agent.reset();
-				this.#prunedTerminalFailure = undefined;
-				this.tokenRate.reset();
+				if (!changingCwd) resetAgent();
 				if (options?.drop && previousSessionFile) {
 					try {
 						await this.sessionManager.dropSession(previousSessionFile);
@@ -13450,10 +13467,42 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else {
 					await this.sessionManager.flush();
 				}
-				await this.sessionManager.newSession({
-					...options,
-					additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
-				});
+				const previousSessionInit = this.#sessionInit;
+				let scopeChanged = false;
+				try {
+					await this.sessionManager.newSession(
+						{
+							...options,
+							additionalDirectories: changingCwd
+								? undefined
+								: cfgWorkspaceAdditionalDirectories.get(this.settings),
+						},
+						changingCwd && onCwdChange
+							? async () => {
+									scopeChanged = true;
+									this.#sessionInit = undefined;
+									await onCwdChange(nextCwd, previousCwd);
+									await this.sessionManager.setAdditionalDirectories(
+										cfgWorkspaceAdditionalDirectories.get(this.settings),
+									);
+								}
+							: undefined,
+					);
+				} catch (error) {
+					this.#sessionInit = previousSessionInit;
+					if (scopeChanged && onCwdChange) {
+						try {
+							await onCwdChange(previousCwd, nextCwd);
+						} catch (restoreError) {
+							this.beginDispose();
+							throw new Error(
+								`${error instanceof Error ? error.message : String(error)}; could not restore ${previousCwd}: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`,
+							);
+						}
+					}
+					throw error;
+				}
+				if (changingCwd) resetAgent();
 				this.ttsrManager?.resetSession();
 				this.#recordActivation();
 				this.#bash.markSessionTransition(bashTransition);
@@ -13533,6 +13582,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			return true;
 		} finally {
+			if (!this.#isDisposed) this.#reconnectToAgent();
 			if (advisorRecordersDetached) {
 				if (sessionTransitioned) this.#advisors.resetSessionState();
 				else this.#advisors.reattachRecorderFeeds();
@@ -15240,6 +15290,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		sessionPath: string,
 		options?: {
 			onCwdChange?: (newCwd: string, previousCwd: string) => Promise<boolean>;
+			/** A picker target that vanished must not turn into an empty new transcript. */
+			requireExisting?: boolean;
 			/** Collab snapshot adoption keeps the guest's process cwd and marks the replica runtime-only. */
 			preserveLocalCwd?: boolean;
 			/**
@@ -15363,7 +15415,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The file may be reloaded at the same path with a different latest contract (or the
 			// switch rolled back via restoreState); re-read it on the next model call either way.
 			this.#sessionInit = undefined;
-			await this.sessionManager.setSessionFile(sessionPath);
+			if (options?.requireExisting) await this.sessionManager.setSessionFile(sessionPath, { throwIfMissing: true });
+			else await this.sessionManager.setSessionFile(sessionPath);
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;
