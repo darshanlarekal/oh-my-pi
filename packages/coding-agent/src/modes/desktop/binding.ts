@@ -16,11 +16,41 @@ export interface DesktopRow {
 	kind: string;
 	label: string;
 	text: string;
+	id?: string;
+	summary?: string;
 }
 
 export interface DesktopChoice {
 	id: string;
 	label: string;
+}
+
+export interface DesktopSession {
+	id: string;
+	label: string;
+	group: string;
+}
+
+export interface DesktopModel {
+	id: string;
+	label: string;
+	provider: string;
+}
+
+export interface DesktopWorkspace {
+	title: string;
+	projectName: string;
+	projectPath: string;
+	branch: string;
+	activeSessionId: string;
+	modelId: string;
+	modelLabel: string;
+	modelProvider: string;
+	effortId: string;
+	startOnHome: boolean;
+	efforts: DesktopChoice[];
+	sessions: DesktopSession[];
+	models: DesktopModel[];
 }
 
 export interface DesktopField {
@@ -45,7 +75,7 @@ export interface DesktopAction {
 }
 
 export interface DesktopBinding {
-	setWorkspace(title: string, model: string, sessions: DesktopChoice[], models: DesktopChoice[]): void;
+	setWorkspace(workspace: DesktopWorkspace): void;
 	setRows(rows: DesktopRow[]): void;
 	setRow(index: number, row: DesktopRow): void;
 	setBusy(busy: boolean): void;
@@ -78,7 +108,7 @@ interface NativeDesktopApp {
 }
 
 interface NativeDesktopController {
-	setWorkspace(title: string, model: string, sessions: DesktopChoice[], models: DesktopChoice[]): void;
+	setWorkspace(workspace: DesktopWorkspace): void;
 	setRows(rows: DesktopRow[]): void;
 	setRow(index: number, row: DesktopRow): void;
 	setBusy(busy: boolean): void;
@@ -138,7 +168,7 @@ export function createDesktopController(
 		}
 	});
 	return {
-		setWorkspace: (title, model, sessions, models) => native.setWorkspace(title, model, sessions, models),
+		setWorkspace: workspace => native.setWorkspace(workspace),
 		setRows: rows => native.setRows(rows),
 		setRow: (index, row) => native.setRow(index, row),
 		setBusy: busy => native.setBusy(busy),

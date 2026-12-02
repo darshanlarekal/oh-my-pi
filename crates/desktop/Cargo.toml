@@ -16,8 +16,9 @@ resolver = "3"
 [dependencies]
 napi = { version = "3", default-features = true }
 napi-derive = "3"
-rune = { git = "https://github.com/anomalyco/rune", rev = "52f087ad5e5bbbc0c65b2c05275a571ffc0439ff", default-features = false, features = ["accessibility", "embedded-fonts", "wayland-csd-title"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "52f087ad5e5bbbc0c65b2c05275a571ffc0439ff" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "52f087ad5e5bbbc0c65b2c05275a571ffc0439ff", default-features = false, features = ["accessibility", "wayland-csd-title"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "52f087ad5e5bbbc0c65b2c05275a571ffc0439ff", features = ["markdown"] }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "52f087ad5e5bbbc0c65b2c05275a571ffc0439ff" }
 serde_json = "1"
 
 [build-dependencies]

@@ -37,7 +37,8 @@ export class DesktopTranscript {
 	#sink: RowSink;
 	#rows: DesktopRow[] = [];
 	#toolRows = new Map<string, number>();
-	#toolArgs = new Map<string, string>();
+	#dirtyRows = new Set<number>();
+	#optimisticUser: string | undefined;
 	#stream: StreamingRow | undefined;
 	#flushTimer: ReturnType<typeof setTimeout> | undefined;
 	#closed = false;
@@ -51,15 +52,20 @@ export class DesktopTranscript {
 			clearTimeout(this.#flushTimer);
 			this.#flushTimer = undefined;
 		}
+		this.#dirtyRows.clear();
+		this.#optimisticUser = undefined;
 		this.#rows = capRows(rowsFromMessages(messages));
 		this.#stream = undefined;
 		this.#toolRows.clear();
-		this.#toolArgs.clear();
+		for (const [index, row] of this.#rows.entries()) {
+			if (row.kind === "tool" && row.id !== undefined) this.#toolRows.set(row.id, index);
+		}
 		this.#sink.setRows(this.#rows);
 	}
 
 	/** Show a submitted prompt before the provider stream starts. */
 	addUser(text: string): void {
+		this.#optimisticUser = text;
 		this.#append({ kind: "user", label: "You", text });
 	}
 
@@ -90,6 +96,7 @@ export class DesktopTranscript {
 
 	close(): void {
 		this.#closed = true;
+		this.#dirtyRows.clear();
 		if (this.#flushTimer !== undefined) {
 			clearTimeout(this.#flushTimer);
 			this.#flushTimer = undefined;
@@ -99,21 +106,15 @@ export class DesktopTranscript {
 	#messageStart(message: AgentMessage): void {
 		if (message.role === "user") {
 			const text = messageText(message);
-			const last = this.#rows[this.#rows.length - 1];
-			// The host already shows a submitted prompt; the session's echo is not a
-			// second message.
-			if (!last || last.kind !== "user" || last.text !== text) {
-				this.#append({ kind: "user", label: "You", text });
-			}
+			if (this.#optimisticUser !== text) this.#append({ kind: "user", label: "You", text });
+			this.#optimisticUser = undefined;
 			return;
 		}
 		if (message.role === "assistant") {
 			const text = messageText(message);
 			if (text.length === 0) return;
-			const index = this.#rows.length;
-			this.#rows.push({ kind: "assistant", label: "Assistant", text });
-			this.#stream = { index };
-			this.#sink.setRow(index, this.#rows[index]!);
+			this.#stream = { index: this.#rows.length };
+			this.#append({ kind: "assistant", label: "Assistant", text });
 		}
 	}
 
@@ -123,10 +124,8 @@ export class DesktopTranscript {
 		const text = messageText(message);
 		if (!row) {
 			if (text.length === 0) return;
-			const index = this.#rows.length;
-			this.#rows.push({ kind: "assistant", label: "Assistant", text });
-			this.#stream = { index };
-			this.#scheduleFlush(index);
+			this.#stream = { index: this.#rows.length };
+			this.#append({ kind: "assistant", label: "Assistant", text });
 			return;
 		}
 		const current = this.#rows[row.index];
@@ -137,23 +136,27 @@ export class DesktopTranscript {
 
 	#messageEnd(message: AgentMessage): void {
 		if (message.role !== "assistant") return;
-		const row = this.#stream;
-		if (!row) return;
-		const current = this.#rows[row.index];
-		if (current) {
-			current.text = messageText(message) || current.text;
-			this.#sink.setRow(row.index, current);
+		const stream = this.#stream;
+		const text = messageText(message);
+		if (stream) {
+			const row = this.#rows[stream.index]!;
+			row.text = text || row.text;
+			this.#dirtyRows.delete(stream.index);
+			this.#sink.setRow(stream.index, row);
+			this.#stream = undefined;
+		} else if (text) {
+			this.#append({ kind: "assistant", label: "Assistant", text });
 		}
-		this.#stream = undefined;
+		for (const call of toolCalls(message)) this.#toolStart(call.id, call.name, call.arguments);
+		const failure = assistantFailure(message);
+		if (failure) this.#append(failure);
 	}
 
 	#toolStart(id: string, name: string, args: unknown): void {
+		if (this.#toolRows.has(id)) return;
 		const index = this.#rows.length;
-		const summary = summarizeArgs(args);
 		this.#toolRows.set(id, index);
-		this.#toolArgs.set(id, summary);
-		this.#rows.push({ kind: "tool", label: name, text: summary });
-		this.#sink.setRow(index, this.#rows[index]!);
+		this.#append(toolRow(id, name, args));
 	}
 
 	#toolUpdate(id: string, partial: unknown): void {
@@ -161,7 +164,7 @@ export class DesktopTranscript {
 		if (index === undefined) return;
 		const row = this.#rows[index];
 		if (!row) return;
-		row.text = joinParts(this.#toolArgs.get(id) ?? "", summarizeResult(partial));
+		row.text = summarizeResult(partial);
 		this.#scheduleFlush(index);
 	}
 
@@ -169,10 +172,8 @@ export class DesktopTranscript {
 		const index = this.#toolRows.get(id);
 		const row = index === undefined ? undefined : this.#rows[index];
 		if (index === undefined || !row) return;
-		row.kind = isError ? "error" : "toolResult";
-		row.label = isError ? `${name} failed` : name;
-		row.text = joinParts(this.#toolArgs.get(id) ?? "", summarizeResult(result));
-		this.#toolArgs.delete(id);
+		finishTool(row, name, result, isError);
+		this.#dirtyRows.delete(index);
 		this.#toolRows.delete(id);
 		this.#sink.setRow(index, row);
 	}
@@ -184,11 +185,13 @@ export class DesktopTranscript {
 	}
 
 	#scheduleFlush(index: number): void {
-		if (this.#closed || this.#flushTimer !== undefined) return;
+		if (this.#closed) return;
+		this.#dirtyRows.add(index);
+		if (this.#flushTimer !== undefined) return;
 		this.#flushTimer = setTimeout(() => {
 			this.#flushTimer = undefined;
-			const row = this.#rows[index];
-			if (row) this.#sink.setRow(index, row);
+			for (const dirty of this.#dirtyRows) this.#sink.setRow(dirty, this.#rows[dirty]!);
+			this.#dirtyRows.clear();
 		}, STREAM_FLUSH_MS);
 	}
 }
@@ -206,17 +209,17 @@ function rowsFromMessages(messages: readonly AgentMessage[]): DesktopRow[] {
 			if (text.length > 0) rows.push({ kind: "assistant", label: "Assistant", text });
 			for (const call of toolCalls(message)) {
 				toolRows.set(call.id, rows.length);
-				rows.push({ kind: "tool", label: call.name, text: summarizeArgs(call.arguments) });
+				rows.push(toolRow(call.id, call.name, call.arguments));
 			}
+			const failure = assistantFailure(message);
+			if (failure) rows.push(failure);
 			continue;
 		}
 		if (message.role === "toolResult") {
 			const index = toolRows.get(message.toolCallId);
 			const row = index === undefined ? undefined : rows[index];
 			if (index === undefined || !row) continue;
-			row.kind = message.isError ? "error" : "toolResult";
-			row.label = message.isError ? `${message.toolName} failed` : message.toolName;
-			row.text = joinParts(row.text, summarizeResult(message));
+			finishTool(row, message.toolName, message, message.isError);
 		}
 	}
 	return rows;
@@ -296,10 +299,22 @@ function summarizeResult(result: unknown): string {
 	}
 }
 
-function joinParts(head: string, tail: string): string {
-	if (!head) return tail;
-	if (!tail) return head;
-	return `${head}\n${tail}`;
+function assistantFailure(message: Extract<AgentMessage, { role: "assistant" }>): DesktopRow | undefined {
+	const { stopReason, errorMessage } = message;
+	if (stopReason === "aborted")
+		return { kind: "error", label: "Interrupted", text: errorMessage || "Turn interrupted." };
+	if (stopReason === "error") return { kind: "error", label: "Error", text: errorMessage || "The turn failed." };
+	return undefined;
+}
+
+function toolRow(id: string, name: string, args: unknown): DesktopRow {
+	return { id, kind: "tool", label: name, summary: summarizeArgs(args), text: "" };
+}
+
+function finishTool(row: DesktopRow, name: string, result: unknown, isError: boolean): void {
+	row.kind = isError ? "toolError" : "toolResult";
+	row.label = name;
+	row.text = summarizeResult(result);
 }
 
 function truncate(text: string): string {

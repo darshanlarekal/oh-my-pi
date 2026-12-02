@@ -4,19 +4,23 @@
  * the extension UI context and shutdown; it never opens a second process or a
  * client connection.
  */
-import type { Model } from "@oh-my-pi/pi-ai";
+import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { repoForDisplay } from "@oh-my-pi/pi-natives/vcs";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Args } from "../../cli/args";
 import type { ModelRegistry } from "../../config/model-registry";
+import { formatModelStringWithRouting } from "../../config/model-resolver";
 import { Settings } from "../../config/settings";
 import { setCfgApprovalHost } from "../../internal-urls/cfg-protocol";
 import type { ExtensionUIContext } from "../../extensibility/extensions/types";
 import type { AgentSession } from "../../session/agent-session";
 import type { AgentSessionEvent } from "../../session/agent-session-events";
 import { SessionManager } from "../../session/session-manager";
+import type { SessionInfo } from "../../session/session-listing";
 import { initializeExtensions } from "../runtime-init";
-import type { DesktopAction, DesktopChoice, DesktopRow } from "./binding";
+import { formatProviderName } from "../view-model/chrome/format";
+import type { DesktopAction, DesktopSession } from "./binding";
 import { desktopBridge, setDesktopActionHandler } from "./bridge";
 import { createDesktopUIContext, DesktopDialogQueue } from "./dialogs";
 import { desktopClosed, notifyDesktopReady, requestDesktopClose, waitForDesktopClose } from "./lifecycle";
@@ -47,20 +51,89 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 	const { session } = options;
 	const transcript = new DesktopTranscript(binding);
 	let closed = false;
-	let sessions: DesktopChoice[] = [];
+	const manager = session.sessionManager;
+	const { parsedArgs, modelRegistry, settings } = options;
+	let projectPath = manager.getCwd();
+	let branch = "";
+	let sessions: DesktopSession[] = [];
+	let workspaceReady = false;
+	let reloadVersion = 0;
 
-	const modelKey = (model: Model): string => `${model.provider}/${model.id}`;
-	const refreshWorkspace = async (reloadSessions = false): Promise<void> => {
+	let startOnHome = parsedArgs.resume === true && !parsedArgs.noSession && !parsedArgs.fork;
+	const publishWorkspace = (): void => {
+		if (closed || !workspaceReady || manager.getCwd() !== projectPath) return;
+		const model = session.model;
+		binding.setWorkspace({
+			title: manager.getSessionName()?.trim() || "New session",
+			projectName: path.basename(projectPath) || projectPath,
+			projectPath,
+			branch,
+			activeSessionId: manager.isSessionOnDisk() ? (manager.getSessionFile() ?? "") : "",
+			modelId: model ? formatModelStringWithRouting(model) : "",
+			modelLabel: model?.name || model?.id || "",
+			modelProvider: model ? formatProviderName(model.provider) : "",
+			effortId: session.configuredThinkingLevel() ?? "",
+			startOnHome,
+			efforts: session.getAvailableEffortSelectors().map(id => ({
+				id,
+				label: id[0].toUpperCase() + id.slice(1),
+			})),
+			sessions,
+			models: modelRegistry.getAvailable().map(candidate => ({
+				id: formatModelStringWithRouting(candidate),
+				label: candidate.name || candidate.id,
+				provider: formatProviderName(candidate.provider),
+			})),
+		});
+		startOnHome = false;
+	};
+
+	const refreshWorkspace = async (): Promise<void> => {
 		if (closed) return;
-		const models = options.modelRegistry.getAvailable().map(model => ({
-			id: modelKey(model),
-			label: modelKey(model),
-		}));
-		if (reloadSessions) sessions = await listRecentSessions(session, options.parsedArgs, options.settings);
+		const version = ++reloadVersion;
+		const cwd = manager.getCwd();
+		const [listing, currentBranch] = await Promise.all([
+			listRecentSessions(cwd, parsedArgs, settings),
+			readBranch(cwd),
+		]);
+		if (closed || version !== reloadVersion) return;
+		sessions = projectSessions(listing.sessions);
+		projectPath = cwd;
+		branch = currentBranch;
+		workspaceReady = true;
+		publishWorkspace();
+		void listing.complete.then(
+			complete => {
+				if (complete === listing.sessions || closed || version !== reloadVersion) return;
+				sessions = projectSessions(complete);
+				publishWorkspace();
+			},
+			error => logger.warn("Desktop could not finish listing sessions", { error: errorMessage(error) }),
+		);
+	};
+
+	const syncSession = async (): Promise<void> => {
 		if (closed) return;
-		const current = session.model ? modelKey(session.model) : "";
-		const name = session.sessionManager.getSessionName()?.trim() || "New session";
-		binding.setWorkspace(name, current, sessions, models);
+		const cwd = manager.getCwd();
+		if (cwd !== projectPath) {
+			projectPath = cwd;
+			branch = "";
+			sessions = [];
+		}
+		publishWorkspace();
+		transcript.hydrate(session.agent.state.messages);
+		binding.setBusy(session.isStreaming);
+		await refreshWorkspace();
+	};
+
+	const refreshAfterTurn = async (): Promise<void> => {
+		const sessionId = manager.getSessionId();
+		try {
+			await manager.flush();
+		} catch (error) {
+			logger.warn("Desktop could not flush the session", { error: errorMessage(error) });
+		}
+		if (!closed && manager.getSessionId() === sessionId) await refreshWorkspace();
 	};
 
 	const stopForClose = (): void => {
@@ -81,6 +154,10 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 				binding.setStatus("");
 				transcript.hydrate(session.agent.state.messages);
 				break;
+			case "turn_end":
+				if (!parsedArgs.noSession) void refreshAfterTurn();
+				else void refreshWorkspace();
+				break;
 			case "notice":
 				binding.setStatus(`${event.level}: ${event.message}`);
 				break;
@@ -91,7 +168,8 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 				if (!event.success) binding.setStatus(`Retry failed: ${event.finalError ?? "unknown error"}`);
 				break;
 			case "model_changed":
-				void refreshWorkspace();
+			case "thinking_level_changed":
+				publishWorkspace();
 				break;
 			case "queue_update": {
 				const queued = event.steering.length + event.followUp.length;
@@ -104,6 +182,10 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 		transcript.handle(event);
 	};
 	const unsubscribe = session.subscribe(onEvent);
+	const unsubscribeName = manager.onSessionNameChanged(() => {
+		publishWorkspace();
+		if (manager.isSessionOnDisk()) void refreshWorkspace();
+	});
 
 	const handleAction = async (action: DesktopAction): Promise<void> => {
 		if (closed) return;
@@ -135,8 +217,7 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 						binding.setStatus("New session was cancelled.");
 						return;
 					}
-					transcript.hydrate(session.agent.state.messages);
-					await refreshWorkspace(true);
+					await syncSession();
 					return;
 				}
 				case "resume": {
@@ -145,27 +226,33 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 						binding.setStatus("Session switch was cancelled.");
 						return;
 					}
-					transcript.hydrate(session.agent.state.messages);
-					await refreshWorkspace(true);
+					await syncSession();
 					return;
 				}
 				case "model": {
-					const model = options.modelRegistry
+					const model = modelRegistry
 						.getAvailable()
-						.find(candidate => modelKey(candidate) === action.value);
+						.find(candidate => formatModelStringWithRouting(candidate) === action.value);
 					if (!model) {
 						binding.setStatus(`Model ${action.value} is not available.`);
 						return;
 					}
 					await session.setModelTemporary(model);
-					await refreshWorkspace();
+					return;
+				}
+				case "effort": {
+					const effort = session.getAvailableEffortSelectors().find(id => id === action.value);
+					if (effort === undefined) {
+						binding.setStatus(`Effort ${action.value} is not available for the current model.`);
+						return;
+					}
+					session.setThinkingLevel(effort);
 					return;
 				}
 				case "send": {
 					const text = action.value.trim();
 					if (text.length === 0) return;
-					transcript.addUser(text);
-					await session.prompt(text);
+					await session.prompt(text, { streamingBehavior: "steer" });
 					return;
 				}
 				default:
@@ -199,7 +286,7 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 	});
 	binding.setBusy(session.agent.state.isStreaming);
 	transcript.hydrate(session.agent.state.messages);
-	await refreshWorkspace(true);
+	await refreshWorkspace();
 	binding.setStatus(options.notices.at(-1) ?? "");
 	notifyDesktopReady();
 
@@ -212,10 +299,7 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 				reportRuntimeError: error => binding.setStatus(`Extension error (${error.event}): ${error.error}`),
 				wrapSessionChange: async change => {
 					const result = await change();
-					if (result.cancelled === false) {
-						transcript.hydrate(session.agent.state.messages);
-						await refreshWorkspace(true);
-					}
+					if (result.cancelled === false) await syncSession();
 					return result;
 				},
 			});
@@ -229,6 +313,7 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 		setCfgApprovalHost(null);
 		desktopClosed.removeEventListener("abort", stopForClose);
 		unsubscribe();
+		unsubscribeName();
 		transcript.close();
 		dialogs.shutdown();
 		try {
@@ -262,32 +347,37 @@ async function submitInitialPrompts(
 	}
 }
 
-async function listRecentSessions(
-	session: AgentSession,
-	parsedArgs: Args,
-	settings: Settings,
-): Promise<DesktopChoice[]> {
+async function readBranch(cwd: string): Promise<string> {
 	try {
-		const listing = await SessionManager.listForPicker(
-			session.sessionManager.getCwd(),
-			parsedArgs.sessionDir,
-			undefined,
-			"repo",
-			settings,
-		);
-		return listing.sessions.slice(0, 40).map(info => ({
-			id: info.path,
-			label: info.title?.trim() || info.id,
-		}));
+		return (await repoForDisplay(cwd)?.label()) ?? "";
+	} catch (error) {
+		logger.debug("Desktop could not read the repository branch", { error: errorMessage(error) });
+		return "";
+	}
+}
+
+async function listRecentSessions(cwd: string, parsedArgs: Args, settings: Settings) {
+	try {
+		return await SessionManager.listForPicker(cwd, parsedArgs.sessionDir, undefined, "repo", settings);
 	} catch (error) {
 		logger.warn("Desktop could not list sessions", { error: errorMessage(error) });
-		return [];
+		const sessions: SessionInfo[] = [];
+		return { sessions, complete: Promise.resolve(sessions) };
 	}
+}
+
+function projectSessions(sessions: readonly SessionInfo[]): DesktopSession[] {
+	const today = new Date();
+	today.setHours(0, 0, 0, 0);
+	const yesterday = new Date(today);
+	yesterday.setDate(yesterday.getDate() - 1);
+	return sessions.slice(0, 40).map(info => ({
+		id: info.path,
+		label: info.title?.trim() || info.firstMessage.trim().split("\n", 1)[0].slice(0, 120) || info.id,
+		group: info.modified >= today ? "Today" : info.modified >= yesterday ? "Yesterday" : "Older",
+	}));
 }
 
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
-
-// Referenced by the workspace snapshot type; kept exported for host tests.
-export type { DesktopRow };

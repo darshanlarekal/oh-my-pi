@@ -22,7 +22,7 @@ mod view;
 
 use view::State;
 
-/// One option in a session or model list.
+/// One selectable effort or dialog option.
 #[napi(object)]
 #[derive(Clone, Debug, Default)]
 pub struct DesktopChoice {
@@ -30,14 +30,50 @@ pub struct DesktopChoice {
 	pub label: String,
 }
 
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct DesktopSession {
+	pub id:    String,
+	pub label: String,
+	pub group: String,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct DesktopModel {
+	pub id:       String,
+	pub label:    String,
+	pub provider: String,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct DesktopWorkspace {
+	pub title:             String,
+	pub project_name:      String,
+	pub project_path:      String,
+	pub branch:            String,
+	pub active_session_id: String,
+	pub model_id:          String,
+	pub model_label:       String,
+	pub model_provider:    String,
+	pub effort_id:         String,
+	pub start_on_home:     bool,
+	pub efforts:           Vec<DesktopChoice>,
+	pub sessions:          Vec<DesktopSession>,
+	pub models:            Vec<DesktopModel>,
+}
+
 /// One rendered workspace row: a user prompt, assistant text, tool call,
 /// tool result, notice or error.
 #[napi(object)]
 #[derive(Clone, Debug, Default)]
 pub struct DesktopRow {
-	pub kind:  String,
-	pub label: String,
-	pub text:  String,
+	pub kind:    String,
+	pub label:   String,
+	pub text:    String,
+	pub id:      Option<String>,
+	pub summary: Option<String>,
 }
 
 /// One form field the window renders. `kind` is `text`, `password`, `number`,
@@ -72,7 +108,7 @@ pub struct DesktopAnswer {
 }
 
 /// A gesture the window sends to the agent worker. `kind` is `send`, `stop`,
-/// `retry`, `new`, `resume`, `model`, `answer`, `cancel` or `edit`.
+/// `retry`, `new`, `resume`, `model`, `effort`, `answer`, `cancel` or `edit`.
 #[napi(object)]
 #[derive(Clone, Debug, Default)]
 pub struct DesktopAction {
@@ -123,12 +159,7 @@ fn now_ms() -> u64 {
 /// Updates the window applies on the UI thread. Values are owned so a worker
 /// can queue them without borrowing its own state.
 enum Command {
-	Workspace {
-		title:    String,
-		model:    String,
-		sessions: Vec<DesktopChoice>,
-		models:   Vec<DesktopChoice>,
-	},
+	Workspace(DesktopWorkspace),
 	Rows(Vec<DesktopRow>),
 	Row(u32, DesktopRow),
 	Busy(bool),
@@ -258,6 +289,8 @@ impl DesktopApp {
 				state.request_close();
 				rune::CloseResponse::Defer
 			});
+		#[cfg(target_os = "linux")]
+		let app = app.titlebar(rune::Titlebar::new(view::TITLEBAR_H));
 		slot.publish(app.handle());
 		PENDING.with(|pending| {
 			pending.borrow_mut().insert(token.clone(), app);
@@ -336,14 +369,8 @@ impl DesktopController {
 	}
 
 	#[napi]
-	pub fn set_workspace(
-		&self,
-		title: String,
-		model: String,
-		sessions: Vec<DesktopChoice>,
-		models: Vec<DesktopChoice>,
-	) {
-		slot(&self.token).apply(Command::Workspace { title, model, sessions, models });
+	pub fn set_workspace(&self, workspace: DesktopWorkspace) {
+		slot(&self.token).apply(Command::Workspace(workspace));
 	}
 
 	#[napi]
