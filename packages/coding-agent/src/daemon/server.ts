@@ -304,7 +304,7 @@ class Daemon {
 				await this.#attach(state, request);
 				return;
 			}
-			const abortable = request.op === "wait" || request.op === "logs";
+			const abortable = request.op === "wait" || request.op === "logs" || request.op === "pty-screen";
 			const controller = abortable ? new AbortController() : undefined;
 			if (controller) state.inFlight.set(id, controller);
 			let result: unknown;
@@ -374,6 +374,10 @@ class Daemon {
 				return units.wait(request, signal);
 			case "send":
 				return units.send(request);
+			case "pty-screen":
+				return units.ptyScreen(request, signal);
+			case "pty-change":
+				return units.ptyChange(request);
 			case "cancel": {
 				const controller = state.inFlight.get(request.requestId);
 				if (!controller) return { cancelled: false } satisfies DaemonResults["cancel"];

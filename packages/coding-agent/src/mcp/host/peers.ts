@@ -8,6 +8,9 @@ import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ManagedChild, ManagedChildState } from "../../daemon/module";
 import { type MCPTransportKind, MCPTransportError, normalizeMCPTransportError } from "../errors";
 import {
+	isMcpEventStreamNotification,
+	MCP_EVENTS_LIST,
+	MCP_EVENTS_STREAM,
 	isModernErrorCode,
 	MCP_LEGACY_PROTOCOL_VERSION,
 	MCP_PROTOCOL_VERSION,
@@ -401,12 +404,20 @@ class ModernPeer implements McpPeer {
 	readonly #wire: PeerWire;
 	/** Open `subscriptions/listen` streams by request id, which tags their notifications. */
 	readonly #listens = new Map<string | number, ModernListen>();
+	readonly #events = new Map<
+		string | number,
+		{
+			sink: NonNullable<McpPeerRequestOptions["onStreamNotification"]>;
+			close(): void;
+		}
+	>();
 	/**
 	 * Streamable HTTP only: header annotations by tool name, learned from the
 	 * `tools/list` pages that passed through. A tool whose annotations are
 	 * invalid maps to none and is dropped from the list.
 	 */
 	readonly #paramHeaders = new Map<string, ParamHeader[]>();
+	readonly #eventHeaders = new Map<string, ParamHeader[]>();
 	readonly #toolsLoadTimeoutMs: number;
 	#toolsLoad: ToolsLoad | undefined;
 
@@ -417,6 +428,7 @@ class ModernPeer implements McpPeer {
 		wire.onNotification = (method, params) => this.#onNotification(method, params);
 		void wire.closed.then(() => {
 			for (const listen of this.#listens.values()) listen.close();
+			for (const stream of this.#events.values()) stream.close();
 		});
 		if (wire.upstream instanceof HttpUpstream) {
 			wire.upstream.requestHeaders = (method, params) => this.#mcpParamHeaders(method, params);
@@ -431,10 +443,22 @@ class ModernPeer implements McpPeer {
 		if (method === "notifications/cancelled") {
 			// A server tears a subscription down by cancelling its listen request.
 			const id = params.requestId;
-			if (typeof id === "string" || typeof id === "number") this.#listens.get(id)?.close();
+			if (typeof id === "string" || typeof id === "number") {
+				this.#listens.get(id)?.close();
+				this.#events.get(id)?.close();
+			}
 			return;
 		}
 		const id = subscriptionIdOf(params);
+		if (isMcpEventStreamNotification(method)) {
+			const stream = id === undefined ? undefined : this.#events.get(id);
+			if (stream) {
+				const meta = isRecord(params._meta) ? { ...params._meta } : {};
+				delete meta[MCPMeta.subscriptionId];
+				stream.sink(method, { ...params, _meta: meta });
+			}
+			return;
+		}
 		const listen = id === undefined ? undefined : this.#listens.get(id);
 		if (!listen) return;
 		if (method === MCP_SUBSCRIPTION_ACKNOWLEDGED) {
@@ -451,9 +475,14 @@ class ModernPeer implements McpPeer {
 		params: Record<string, unknown>,
 		options?: McpPeerRequestOptions,
 	): Promise<Record<string, unknown>> {
+		if (method === MCP_EVENTS_STREAM) return this.#streamEvents(params, options);
 		if (!(this.#wire.upstream instanceof HttpUpstream)) return this.#wire.call(method, params, options);
 		if (method === "tools/list") {
 			return this.#admitTools(await this.#wire.call(method, params, options), params.cursor === undefined);
+		}
+		if (method === MCP_EVENTS_LIST) {
+			const result = await this.#wire.call(method, params, options);
+			return this.#admitHeaders(result, "events", this.#eventHeaders, params.cursor === undefined);
 		}
 		if (method !== "tools/call") return this.#wire.call(method, params, options);
 
@@ -474,20 +503,56 @@ class ModernPeer implements McpPeer {
 
 	/** Record the header annotations of a `tools/list` page and drop the tools whose annotations are invalid. */
 	#admitTools(result: Record<string, unknown>, firstPage: boolean): Record<string, unknown> {
-		if (firstPage) this.#paramHeaders.clear();
-		if (!Array.isArray(result.tools)) return result;
+		return this.#admitHeaders(result, "tools", this.#paramHeaders, firstPage);
+	}
+
+	#admitHeaders(
+		result: Record<string, unknown>,
+		key: "tools" | "events",
+		catalog: Map<string, ParamHeader[]>,
+		firstPage: boolean,
+	): Record<string, unknown> {
+		if (firstPage) catalog.clear();
+		const entries = result[key];
+		if (!Array.isArray(entries)) return result;
 		const admitted: unknown[] = [];
-		for (const tool of result.tools) {
-			if (!isRecord(tool) || typeof tool.name !== "string") {
-				admitted.push(tool);
+		for (const entry of entries) {
+			if (!isRecord(entry) || typeof entry.name !== "string") {
+				admitted.push(entry);
 				continue;
 			}
-			const headers = paramHeadersOf(tool.inputSchema);
-			this.#paramHeaders.set(tool.name, headers ?? []);
-			if (headers) admitted.push(tool);
-			else logger.warn("Dropped an MCP tool with an invalid x-mcp-header annotation", { tool: tool.name });
+			const headers = paramHeadersOf(entry.inputSchema);
+			catalog.set(entry.name, headers ?? []);
+			if (headers) admitted.push(entry);
+			else
+				logger.warn("Dropped an MCP catalog entry with an invalid x-mcp-header annotation", {
+					key,
+					name: entry.name,
+				});
 		}
-		return admitted.length === result.tools.length ? result : { ...result, tools: admitted };
+		return admitted.length === entries.length ? result : { ...result, [key]: admitted };
+	}
+
+	async #streamEvents(
+		params: Record<string, unknown>,
+		options: McpPeerRequestOptions | undefined,
+	): Promise<Record<string, unknown>> {
+		const sink = options?.onStreamNotification;
+		if (!sink) throw new Error("An MCP event stream requires a notification receiver.");
+		const controller = new AbortController();
+		const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+		let id: string | number | undefined;
+		try {
+			return await this.#wire.call(MCP_EVENTS_STREAM, params, {
+				signal,
+				onRequestId: allocated => {
+					id = allocated;
+					this.#events.set(allocated, { sink, close: () => controller.abort() });
+				},
+			});
+		} finally {
+			if (id !== undefined) this.#events.delete(id);
+		}
 	}
 
 	/**
@@ -539,8 +604,10 @@ class ModernPeer implements McpPeer {
 	}
 
 	#mcpParamHeaders(method: string, params: Record<string, unknown>): Record<string, string> | undefined {
-		if (method !== "tools/call" || typeof params.name !== "string") return undefined;
-		const annotations = this.#paramHeaders.get(params.name);
+		if (typeof params.name !== "string") return undefined;
+		const catalog =
+			method === MCP_EVENTS_STREAM ? this.#eventHeaders : method === "tools/call" ? this.#paramHeaders : undefined;
+		const annotations = catalog?.get(params.name);
 		if (!annotations || annotations.length === 0) return undefined;
 		const headers: Record<string, string> = {};
 		for (const annotation of annotations) {
@@ -615,7 +682,12 @@ class ModernPeer implements McpPeer {
 	snapshot(): McpPeerState | undefined {
 		const base = this.#wire.snapshot();
 		// The sessions behind the open listens do not survive a re-exec; `restore` cancels them upstream.
-		return base && { child: base.child, state: { transport: base.state, listens: [...this.#listens.keys()] } };
+		return (
+			base && {
+				child: base.child,
+				state: { transport: base.state, listens: [...this.#listens.keys(), ...this.#events.keys()] },
+			}
+		);
 	}
 }
 

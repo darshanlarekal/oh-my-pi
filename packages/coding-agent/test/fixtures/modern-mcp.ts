@@ -69,6 +69,7 @@ function startServer(): void {
 	const ttlMs = Number(process.env[TTL_ENV] ?? 60_000);
 	const logFile = process.env[LOG_ENV];
 	const subscriptions = new Map<Id, Subscription>();
+	const eventStreams = new Map<Id, string>();
 	const running = new Map<Id, NodeJS.Timeout>();
 	let extraTool = false;
 	let calls = 0;
@@ -170,6 +171,7 @@ function startServer(): void {
 			const target = params.requestId;
 			if (typeof target !== "string" && typeof target !== "number") return;
 			subscriptions.delete(target);
+			eventStreams.delete(target);
 			clearTimeout(running.get(target));
 			running.delete(target);
 			return;
@@ -205,6 +207,7 @@ function startServer(): void {
 						tools: { listChanged: true },
 						resources: { subscribe: true, listChanged: true },
 						prompts: {},
+						extensions: { "io.modelcontextprotocol/events": {} },
 					},
 					instructions: INSTRUCTIONS,
 					ttlMs,
@@ -236,6 +239,25 @@ function startServer(): void {
 			case "prompts/get":
 				reply(id, { messages: [{ role: "user", content: { type: "text", text: "hello" } }] });
 				return;
+			case "events/stream":
+				eventStreams.set(id, String(params.name));
+				notify(id, "notifications/events/active", { cursor: null, heartbeatMs: 30_000 });
+				return;
+			case "fixture/emit": {
+				let delivered = 0;
+				for (const [stream, name] of eventStreams) {
+					if (name !== params.name) continue;
+					notify(stream, "notifications/events/event", {
+						name,
+						eventId: params.eventId,
+						timestamp: new Date().toISOString(),
+						data: {},
+					});
+					delivered++;
+				}
+				reply(id, { delivered });
+				return;
+			}
 			case "subscriptions/listen": {
 				const filter = record(params.notifications) ?? {};
 				const uris = Array.isArray(filter.resourceSubscriptions)

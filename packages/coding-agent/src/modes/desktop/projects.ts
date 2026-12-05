@@ -36,8 +36,11 @@ export class DesktopProjects {
 	#projectPaths = new Map<string, string>();
 	#sessions: DesktopSession[] | undefined;
 	#projects: DesktopProject[] | undefined;
+	#projectOrder: string[] = [];
 	#activeCwd = "";
 	#remembered: readonly string[] | undefined;
+	#pinned: ReadonlySet<string> = new Set();
+	#archived: ReadonlySet<string> = new Set();
 	#nextDay = 0;
 
 	constructor(public loading: boolean) {}
@@ -70,19 +73,52 @@ export class DesktopProjects {
 		this.#invalidate();
 	}
 
+	/**
+	 * Pins and archived sessions are keyed by the durable session id, not the
+	 * transcript path, so aliases and `/move` renames keep their marks. Sets are
+	 * replaced wholesale; the next snapshot reads them.
+	 */
+	setMarks(pinned: ReadonlySet<string>, archived: ReadonlySet<string>): void {
+		this.#pinned = pinned;
+		this.#archived = archived;
+		this.#invalidate();
+	}
+
+	/** The verified picker row a session action names, resolving equivalent paths. */
+	sessionInfo(file: string): SessionInfo | undefined {
+		const direct = this.#rows.get(file);
+		if (direct) return direct;
+		if (!file) return undefined;
+		try {
+			const canonical = resolveEquivalentPath(file);
+			for (const row of this.#rows.values()) {
+				if (resolveEquivalentPath(row.path) === canonical) return row;
+			}
+		} catch {
+			return undefined;
+		}
+		return undefined;
+	}
+
 	snapshot(cwd: string, remembered: readonly string[]): { projects: DesktopProject[]; sessions: DesktopSession[] } {
 		const sessions = this.#sessionRows();
 		if (!this.#projects || this.#activeCwd !== cwd || this.#remembered !== remembered) {
 			this.#activeCwd = cwd;
 			this.#remembered = remembered;
-			const paths = new Set<string>();
-			for (const row of sessions) if (row.projectPath) paths.add(row.projectPath);
-			paths.add(this.#projectPath(cwd));
+			const discovered = new Set<string>();
+			for (const row of sessions) if (row.projectPath) discovered.add(row.projectPath);
+			discovered.add(this.#projectPath(cwd));
 			for (const dir of remembered) {
 				const project = this.#projectPath(dir);
-				if (project) paths.add(project);
+				if (project) discovered.add(project);
 			}
-			this.#projects = Array.from(paths, dir => ({ path: dir, label: path.basename(dir) || dir }));
+			// Switching sessions or updating one transcript changes recency, not
+			// where its group sits. Keep the order a group first appeared in and
+			// append only genuinely new folders.
+			const order = this.#projectOrder.filter(project => discovered.delete(project));
+			for (const project of discovered) order.push(project);
+			this.#projectOrder = order;
+			this.#projects = order.map(dir => ({ path: dir, label: path.basename(dir) || dir }));
 		}
 		return { projects: this.#projects, sessions };
 	}
@@ -128,9 +164,12 @@ export class DesktopProjects {
 			}
 			sessions.push({
 				id: row.path,
+				sessionId: row.id,
 				label: desktopTitle(sessionDisplayName(row)),
 				group: row.modified >= today ? "Today" : row.modified >= yesterday ? "Yesterday" : "Older",
 				projectPath: this.#projectPath(row.cwd),
+				pinned: this.#pinned.has(row.id),
+				archived: this.#archived.has(row.id),
 			});
 		}
 		this.#sessions = sessions;

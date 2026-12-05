@@ -2207,13 +2207,16 @@ dependencies = [
 name = "omp-desktop"
 version = "0.1.0"
 dependencies = [
+ "image",
  "napi",
  "napi-build",
  "napi-derive",
  "rune",
  "rune-kit",
+ "rune-notify",
  "rune-theme-opencode",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -2906,6 +2909,22 @@ dependencies = [
 name = "rune-motion"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=52f087ad5e5bbbc0c65b2c05275a571ffc0439ff#52f087ad5e5bbbc0c65b2c05275a571ffc0439ff"
+
+[[package]]
+name = "rune-notify"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=52f087ad5e5bbbc0c65b2c05275a571ffc0439ff#52f087ad5e5bbbc0c65b2c05275a571ffc0439ff"
+dependencies = [
+ "async-channel",
+ "async-io",
+ "block2 0.6.2",
+ "futures-lite",
+ "objc2 0.6.5",
+ "windows",
+ "windows-core",
+ "windows-registry",
+ "zbus",
+]
 
 [[package]]
 name = "rune-spell"

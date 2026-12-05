@@ -820,12 +820,12 @@ export class Setting<T, Id extends string = string> extends Derived<T> {
 	}
 
 	/**
-	 * Adds (`member`) or removes `item` in this list setting's persisted global value, leaving every
-	 * other item as it is.
+	 * Adds (`member`) or removes one or more items in this list setting's persisted global value,
+	 * leaving every other item as it is.
 	 *
 	 * @throws Error when this is not a list setting or the resulting list does not fit the definition.
 	 */
-	setMember(scope: ScopeLike, item: string, options: { member: boolean }): void {
+	setMember(scope: ScopeLike, item: string | readonly string[], options: { member: boolean }): void {
 		settingsOf(scope).writeMember(this, item, options);
 	}
 

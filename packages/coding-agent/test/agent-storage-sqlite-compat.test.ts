@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, expect, it, vi } from "bun:test";
 import { closeMemoryDb, openMemoryDb } from "@oh-my-pi/pi-coding-agent/memories/storage";
 import { AgentStorage, SCHEMA_VERSION } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -44,6 +44,26 @@ it("creates fresh storage without unixepoch defaults", async () => {
 	storage.recordModelUsage("openai/gpt-5");
 	expect(storage.getModelUsageOrder()).toEqual(["openai/gpt-5"]);
 	expectPortableSchema(path);
+});
+
+it("orders picks made at the same instant and sees picks from other connections", async () => {
+	const path = dbPath();
+	const storage = await AgentStorage.open(path);
+	const second = new Database(path);
+	const now = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+	try {
+		storage.recordModelUsage("p/first");
+		storage.recordModelUsage("p/second");
+		storage.recordModelUsage("p/first");
+		expect(storage.getModelUsageOrder()).toEqual(["p/first", "p/second"]);
+		second
+			.prepare("INSERT INTO model_usage (model_key, last_used_at) VALUES (?, ?)")
+			.run("p/external", 1_800_000_000);
+		expect(storage.getModelUsageOrder()).toEqual(["p/external", "p/first", "p/second"]);
+	} finally {
+		now.mockRestore();
+		second.close();
+	}
 });
 
 it("migrates legacy unixepoch schemas, keeps their rows, and clears migrated settings", async () => {

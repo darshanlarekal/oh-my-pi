@@ -23,6 +23,7 @@ import { type MCPTransportKind, MCPTransportError, normalizeMCPTransportError } 
 import {
 	hasResourceSubscriptions,
 	isCacheableMethod,
+	MCP_EVENTS_STREAM,
 	MCP_PROTOCOL_VERSION,
 	MCP_SUBSCRIPTION_ACKNOWLEDGED,
 	MCPErrorCode,
@@ -49,7 +50,15 @@ import {
 	mcpPublicIdentity,
 	OmpMeta,
 } from "./contract";
-import type { McpPeer, McpPeerDeps, McpPeerState, McpPeerSubscription, McpRoot, McpUpstreams } from "./peer";
+import type {
+	McpPeer,
+	McpPeerDeps,
+	McpPeerRequestOptions,
+	McpPeerState,
+	McpPeerSubscription,
+	McpRoot,
+	McpUpstreams,
+} from "./peer";
 import { cacheParamsKey, isFresh, MCP_ERA_RECHECK_MS, type McpCacheEntry, type McpStore } from "./store";
 
 type RequestId = string | number;
@@ -729,7 +738,15 @@ export class McpEndpoint implements ModuleUnit {
 				: undefined;
 		let response: unknown;
 		try {
-			const result = await this.#answer(link, method, forwarded, meta[OmpMeta.cache], controller.signal, onProgress);
+			const result =
+				method === MCP_EVENTS_STREAM
+					? await this.#call(method, forwarded, {
+							signal: controller.signal,
+							onStreamNotification: (name, body) => {
+								if (link.requests.get(id) === controller) link.send(streamNotification(name, body, id));
+							},
+						})
+					: await this.#answer(link, method, forwarded, meta[OmpMeta.cache], controller.signal, onProgress);
 			response = { jsonrpc: "2.0", id, result };
 		} catch (error) {
 			response = errorResponse(id, this.#encode(error));
@@ -796,7 +813,7 @@ export class McpEndpoint implements ModuleUnit {
 	async #call(
 		method: string,
 		params: Record<string, unknown>,
-		options: { signal: AbortSignal; onProgress?: (progress: Record<string, unknown>) => void },
+		options: McpPeerRequestOptions & { signal: AbortSignal },
 	): Promise<Record<string, unknown>> {
 		this.#inflight++;
 		this.#armIdle();

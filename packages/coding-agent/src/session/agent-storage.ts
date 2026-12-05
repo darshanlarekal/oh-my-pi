@@ -37,6 +37,8 @@ type ModelUsageRow = {
 	model_key: string;
 };
 
+type DataVersionRow = { data_version: number };
+
 /** Row shape for model_perf table queries */
 type ModelPerfRow = {
 	model_key: string;
@@ -176,6 +178,7 @@ type AgentConnection = {
 	setCache: Statement;
 	upsertModelUsage: Statement;
 	listModelUsage: Statement;
+	dataVersion: Statement;
 	upsertModelPerf: Statement;
 	listModelPerf: Statement;
 	usage: Record<UsageKind, UsageStatements>;
@@ -228,7 +231,7 @@ export class AgentStorage implements AgentStorageApi {
 	#authOpening?: Promise<AgentConnection>;
 	#authReady?: AgentConnection;
 	#preservedPath?: string;
-	#modelUsageCache: string[] | null = null;
+	#modelUsageCache: { version: number; keys: string[] } | null = null;
 	/** Only the real user db auto-imports stats.db history; custom paths (tests, embedding) opt in explicitly. */
 	#autoPerfBackfill: boolean;
 	/** One backfill *check* per process; the persistent gate is the meta marker. */
@@ -293,10 +296,10 @@ export class AgentStorage implements AgentStorageApi {
 				setCache: prepare(
 					"INSERT INTO cache (key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
 				),
-				upsertModelUsage: prepare(
-					`INSERT INTO model_usage (model_key, last_used_at) VALUES (?, ${SQLITE_NOW_EPOCH}) ON CONFLICT(model_key) DO UPDATE SET last_used_at = ${SQLITE_NOW_EPOCH}`,
-				),
-				listModelUsage: prepare("SELECT model_key FROM model_usage ORDER BY last_used_at DESC"),
+				upsertModelUsage: prepare("INSERT OR REPLACE INTO model_usage (model_key, last_used_at) VALUES (?, ?)"),
+				// REPLACE assigns a fresh rowid so picks in the same millisecond have an order.
+				listModelUsage: prepare("SELECT model_key FROM model_usage ORDER BY last_used_at DESC, rowid DESC"),
+				dataVersion: prepare("PRAGMA data_version"),
 				// Halve the aggregates after MODEL_PERF_DECAY_AT samples so old measurements fade.
 				upsertModelPerf: prepare(
 					`INSERT INTO model_perf (model_key, samples, output_tokens, gen_ms, ttft_samples, ttft_ms, updated_at)
@@ -655,7 +658,7 @@ FROM model_usage_legacy
 	 */
 	recordModelUsage(modelKey: string): void {
 		try {
-			this.#connection.upsertModelUsage.run(modelKey);
+			this.#connection.upsertModelUsage.run(modelKey, Date.now() / 1000);
 			this.#modelUsageCache = null;
 		} catch (error) {
 			logger.warn("AgentStorage failed to record model usage", { modelKey, error: String(error) });
@@ -664,17 +667,18 @@ FROM model_usage_legacy
 
 	/**
 	 * Gets model keys ordered by most recently used.
-	 * Results are cached until recordModelUsage is called.
+	 * The cache also invalidates after another connection commits.
 	 * @returns Array of model keys ("provider/modelId") in MRU order
 	 */
 	getModelUsageOrder(): string[] {
-		if (this.#modelUsageCache) {
-			return this.#modelUsageCache;
-		}
 		try {
-			const rows = this.#connection.listModelUsage.all() as ModelUsageRow[];
-			this.#modelUsageCache = rows.map(row => row.model_key);
-			return this.#modelUsageCache;
+			const connection = this.#connection;
+			// PRAGMA data_version returns one SQLite-owned row for an open connection.
+			const { data_version: version } = connection.dataVersion.get() as DataVersionRow;
+			if (this.#modelUsageCache?.version === version) return this.#modelUsageCache.keys;
+			const keys = (connection.listModelUsage.all() as ModelUsageRow[]).map(row => row.model_key);
+			this.#modelUsageCache = { version, keys };
+			return keys;
 		} catch (error) {
 			logger.warn("AgentStorage failed to get model usage order", { error: String(error) });
 			return [];

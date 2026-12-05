@@ -244,7 +244,7 @@ export interface SessionStorage {
 	claimSession?(
 		sessionId: string,
 		sessionPath: string,
-		options?: { draftCwd?: string; draftDirectories?: readonly string[] },
+		options?: { draftCwd?: string; draftDirectories?: readonly string[]; requireLock?: boolean },
 	): (() => void) | null;
 	/**
 	 * Whether another live process holds the claim (see `claimSession`) on the
@@ -1425,7 +1425,7 @@ export class FileSessionStorage implements SessionStorage {
 	claimSession(
 		sessionId: string,
 		sessionPath: string,
-		options?: { draftCwd?: string; draftDirectories?: readonly string[] },
+		options?: { draftCwd?: string; draftDirectories?: readonly string[]; requireLock?: boolean },
 	): (() => void) | null {
 		const onDisk = readSessionHeaderIdSync(sessionPath);
 		if (onDisk !== undefined && onDisk !== sessionId) return null;
@@ -1454,7 +1454,7 @@ export class FileSessionStorage implements SessionStorage {
 				}
 			} catch (err) {
 				logger.debug("Session ownership lease unavailable", { sessionId, error: toError(err).message });
-				if (draftCwd !== undefined) throw err;
+				if (draftCwd !== undefined || options?.requireLock) throw err;
 				return () => {};
 			} finally {
 				moveLock?.release();

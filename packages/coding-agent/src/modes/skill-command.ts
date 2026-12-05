@@ -71,7 +71,8 @@ export function isKnownSkillCommand(ctx: SkillCommandHost, text: string): boolea
  * `@file` text) joins the invocation's args so the skill sees it; it never selects the skill.
  */
 export async function buildSkillCommandPrompt(
-	ctx: Pick<SkillCommandHost, "skillCommands"> & {
+	ctx: {
+		skillCommands: Pick<SkillCommandHost["skillCommands"], "get">;
 		session: Pick<SkillCommandHost["session"], "buildUserSkillPrompt">;
 	},
 	text: string,

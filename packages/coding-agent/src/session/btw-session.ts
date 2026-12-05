@@ -1,27 +1,18 @@
-/**
- * `/btw` side questions for RPC hosts: the `btw`, `btw_cancel` and
- * `get_btw_history` commands plus the `btw_delta` / `btw_record` frames.
- *
- * Mirrors the TUI `BtwController` without its panels: one side question runs
- * at a time against the main session, answers stream as frames, and every
- * turn is checkpointed into the session's BTW history sidecar, so the TUI and
- * RPC hosts read and continue the same topics.
- */
+/** Side-question lifecycle for hosts without the TUI dock. */
 import { logger, toError } from "@oh-my-pi/pi-utils";
-import type { AgentSession } from "../../session/agent-session";
+import type { AgentSession } from "./agent-session";
 import {
 	type BtwHistoryRecord,
 	type BtwHistoryTurn,
 	BtwHistoryConflictError,
 	BtwHistoryStore,
 	getBtwLatestTurn,
-} from "../../session/btw-history";
-import { beginBtwTurn, patchLatestBtwTurn, runBtwTurn } from "../../session/btw-turn";
-import type { RpcBtwDeltaFrame, RpcBtwHistoryRecord, RpcBtwRecordFrame } from "./rpc-types";
+} from "./btw-history";
+import { beginBtwTurn, patchLatestBtwTurn, runBtwTurn } from "./btw-turn";
 
-type RpcBtwOutputFrame =
-	| RpcBtwDeltaFrame
-	| RpcBtwRecordFrame
+type BtwSessionEvent =
+	| { type: "btw_delta"; recordId: string; delta: string }
+	| { type: "btw_record"; record: BtwHistoryRecord }
 	| { type: "notice"; level: "error"; message: string; source: "btw-history" };
 
 interface RunningBtw {
@@ -32,20 +23,15 @@ interface RunningBtw {
 
 const CANCELLED_WHILE_STARTING = "The /btw question was cancelled before it started";
 
-/** The TUI-only `title` heading stays off the wire; hosts head a topic by its question. */
-function toRpcRecord({ title: _title, ...record }: BtwHistoryRecord): RpcBtwHistoryRecord {
-	return record;
-}
-
-export class RpcBtwController {
+export class BtwSession {
 	readonly #session: Pick<AgentSession, "model" | "runEphemeralTurn" | "sessionManager">;
-	readonly #output: (frame: RpcBtwOutputFrame) => void;
+	readonly #output: (event: BtwSessionEvent) => void;
 	#store: BtwHistoryStore | undefined;
 	/** `sessionId \0 artifactsDir` the store was opened for. */
 	#storeKey: string | undefined;
 	#running: RunningBtw | undefined;
-	/** Topic of the `btw` command between validation and its first checkpoint (`null`: a new topic). */
-	#startingTopic: string | null | undefined;
+	/** A new topic has no ID until its first checkpoint. */
+	#starting: { topic: string | null; done: Promise<void> } | undefined;
 	/** Bumped by every cancel and session change; a `btw` still starting from before gives up. */
 	#epoch = 0;
 	/** Terminal checkpoint writes still in flight. */
@@ -55,7 +41,7 @@ export class RpcBtwController {
 
 	constructor(
 		session: Pick<AgentSession, "model" | "runEphemeralTurn" | "sessionManager">,
-		output: (frame: RpcBtwOutputFrame) => void,
+		output: (event: BtwSessionEvent) => void,
 	) {
 		this.#session = session;
 		this.#output = output;
@@ -65,13 +51,14 @@ export class RpcBtwController {
 	 * Start a side question (or a follow-up in topic `recordId`); resolves once it is
 	 * checkpointed as running. The turn itself starts after the caller has answered.
 	 */
-	async ask(question: string, recordId?: string): Promise<RpcBtwHistoryRecord> {
+	async ask(question: string, recordId?: string): Promise<BtwHistoryRecord> {
 		const trimmed = typeof question === "string" ? question.trim() : "";
 		if (!trimmed) throw new Error("btw requires a non-empty question");
-		if (this.#startingTopic !== undefined || this.#running) {
+		if (this.#starting || this.#running) {
 			throw new Error("A /btw question is still running; cancel it first");
 		}
-		this.#startingTopic = recordId ?? null;
+		const starting = Promise.withResolvers<void>();
+		this.#starting = { topic: recordId ?? null, done: starting.promise };
 		const epoch = this.#epoch;
 		try {
 			await this.#settleWrites();
@@ -91,7 +78,7 @@ export class RpcBtwController {
 			}
 			const running: RunningBtw = { record, store, abort: new AbortController() };
 			this.#running = running;
-			this.#output({ type: "btw_record", record: toRpcRecord(record) });
+			this.#output({ type: "btw_record", record });
 			if (epoch !== this.#epoch) {
 				// Cancelled or the session changed while the first checkpoint was written.
 				this.#finish(running, { status: "cancelled", updatedAt: Date.now() });
@@ -99,9 +86,10 @@ export class RpcBtwController {
 			}
 			// A macrotask: the `btw` response is written first, so it never trails this turn's frames.
 			setTimeout(() => void this.#run(running, trimmed, history, conversationKey), 0);
-			return toRpcRecord(record);
+			return record;
 		} finally {
-			this.#startingTopic = undefined;
+			this.#starting = undefined;
+			starting.resolve();
 		}
 	}
 
@@ -115,24 +103,22 @@ export class RpcBtwController {
 			running.abort.abort();
 			return true;
 		}
-		const starting = this.#startingTopic;
-		if (starting === undefined || (recordId !== undefined && starting !== recordId)) return false;
+		const starting = this.#starting;
+		if (!starting || (recordId !== undefined && starting.topic !== recordId)) return false;
 		this.#epoch++;
 		return true;
 	}
 
 	/** Newest first, re-read from disk when idle; a running topic carries its live partial answer. */
-	async history(): Promise<readonly RpcBtwHistoryRecord[]> {
-		const store = await this.#openStore(this.#running === undefined && this.#startingTopic === undefined);
+	async history(): Promise<readonly BtwHistoryRecord[]> {
+		const store = await this.#openStore(!this.#running && !this.#starting);
 		const running = this.#running;
 		const records = new Map(store.getRecords().map(record => [record.id, record]));
 		for (const unsaved of this.#unsaved.values()) {
 			if (unsaved.store === store) records.set(unsaved.record.id, unsaved.record);
 		}
 		if (running?.store === store) records.set(running.record.id, running.record);
-		return [...records.values()]
-			.sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id))
-			.map(toRpcRecord);
+		return [...records.values()].sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
 	}
 
 	/**
@@ -143,6 +129,7 @@ export class RpcBtwController {
 	async close(): Promise<void> {
 		this.#epoch++;
 		this.cancel();
+		await this.#starting?.done;
 		await this.#settleWrites();
 	}
 
@@ -241,7 +228,7 @@ export class RpcBtwController {
 		if (this.#running !== running) return;
 		this.#running = undefined;
 		running.record = patchLatestBtwTurn(running.record, patch);
-		this.#output({ type: "btw_record", record: toRpcRecord(running.record) });
+		this.#output({ type: "btw_record", record: running.record });
 		const write = running.store.upsert(running.record).then(
 			() => {
 				this.#unsaved.delete(running.record.id);

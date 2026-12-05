@@ -1,87 +1,128 @@
 /**
- * Agent worker for `omp desktop`. The main thread runs the Rune window; this
- * worker runs the real `AgentSession` in the same process and publishes to it
- * through the private N-API bridge.
+ * Shared desktop worker module. The init message picks one of two roles: the
+ * window coordinator owns the native controller and spawns one isolate per open
+ * chat, while a session isolate runs the real `AgentSession` for that chat and
+ * publishes to the coordinator through its parent port.
  */
 import { parentPort } from "node:worker_threads";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, setLogicalProjectDir } from "@oh-my-pi/pi-utils";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
-import type { Args } from "../../cli/args";
-import { createDesktopController } from "./binding";
-import { attachDesktopController, dispatchDesktopAction } from "./bridge";
-import { reportDesktopFatal, requestDesktopClose, waitForDesktopClose } from "./lifecycle";
-
-interface DesktopWorkerData {
-	type: "init";
-	token: string;
-	addonPath: string;
-	args: Args;
-	argv: string[];
-}
-
-function isDesktopInit(value: unknown): value is DesktopWorkerData {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		"type" in value &&
-		value.type === "init" &&
-		"token" in value &&
-		typeof value.token === "string" &&
-		"addonPath" in value &&
-		typeof value.addonPath === "string" &&
-		"args" in value &&
-		"argv" in value &&
-		Array.isArray(value.argv)
-	);
-}
-
-function receiveInit(): Promise<DesktopWorkerData> {
-	const deferred = Promise.withResolvers<DesktopWorkerData>();
-	const listen = (message: unknown): void => {
-		if (isDesktopInit(message)) deferred.resolve(message);
-	};
-	const inbox = consumeWorkerInbox();
-	if (inbox) inbox.bind(listen);
-	else parentPort?.on("message", listen);
-	return deferred.promise;
-}
+import type * as RootModule from "../../main";
+import { attachDesktopSession, desktopBridge, dispatchDesktopAction } from "./bridge";
+import type * as WindowModule from "./desktop-window";
+import { desktopClosed, reportDesktopFatal, requestDesktopClose } from "./lifecycle";
+import {
+	isDesktopSessionCommand,
+	isDesktopWorkerInit,
+	type DesktopSessionLaunch,
+	type DesktopWorkerInit,
+} from "./session-wire";
 
 function errorText(error: unknown): string {
 	if (error instanceof Error) return error.stack ?? error.message;
 	return String(error);
 }
 
-async function run(): Promise<void> {
-	const data = await receiveInit();
-	const controller = createDesktopController(data.token, data.addonPath, action => {
-		if (action.kind === "quit") requestDesktopClose();
-		dispatchDesktopAction(action);
-	});
-	attachDesktopController(controller);
-	controller.setStatus("Starting…");
-	const heartbeat = setInterval(() => controller.heartbeat(), 1_000);
+function exitWorker(code: number): void {
 	try {
-		const { runRootCommand } = await import("../../main");
-		await runRootCommand(data.args, data.argv);
+		parentPort?.close();
+	} catch {
+		// Already closed by the host.
+	}
+	// The host settles its session before the module returns; an unrelated
+	// watcher must not keep this isolate alive after the window is gone.
+	setTimeout(() => process.exit(code), 0);
+}
+
+/**
+ * Route the init handshake plus everything the coordinator sends afterwards.
+ * The CLI host buffers messages posted before this module loaded, so a
+ * shutdown that raced startup is replayed here instead of being dropped.
+ */
+function receiveInit(): Promise<DesktopWorkerInit | null> {
+	const deferred = Promise.withResolvers<DesktopWorkerInit | null>();
+	let role: DesktopWorkerInit["type"] | undefined;
+	const listen = (message: unknown): void => {
+		if (isDesktopWorkerInit(message)) {
+			role = message.type;
+			deferred.resolve(message);
+			return;
+		}
+		// Anything else before init came from the coordinator's pre-spawn queue;
+		// it is either a shutdown or an action for the tab that is about to start.
+		if (!isDesktopSessionCommand(message)) return;
+		if (message.type === "shutdown") {
+			requestDesktopClose();
+			return;
+		}
+		if (role === "session") dispatchDesktopAction(message.action);
+	};
+	const inbox = consumeWorkerInbox();
+	if (inbox) inbox.bind(listen);
+	else parentPort?.on("message", listen);
+	if (desktopClosed.aborted) deferred.resolve(null);
+	else desktopClosed.addEventListener("abort", () => deferred.resolve(null), { once: true });
+	return deferred.promise;
+}
+
+async function runSession(launch: DesktopSessionLaunch): Promise<number> {
+	attachDesktopSession();
+	const binding = desktopBridge();
+	// Each tab resolves its project once; `runRootCommand` re-applies the cwd,
+	// so the launch directory stays put and the shared process never chdirs.
+	setLogicalProjectDir(launch.cwd);
+	launch.args.cwd = undefined;
+	launch.args.allowHome = true;
+	launch.args.mode = "desktop";
+	try {
+		// Lazy by role: only a tab may load the agent runtime, and the window
+		// coordinator must not pay for it.
+		const { runRootCommand }: typeof RootModule = require("../../main");
+		await runRootCommand(launch.args, launch.argv, {
+			desktopFreshSession: launch.fresh,
+			desktopForkThroughEntryId: launch.forkThroughEntryId,
+		});
+		return 0;
 	} catch (error) {
 		const detail = errorText(error);
 		const message = error instanceof Error ? error.message : detail;
 		logger.error("Desktop agent failed to start", { error: detail });
-		controller.setBusy(false);
-		controller.setStatus(`Startup failed: ${message}`);
-		controller.setRows([{ kind: "error", label: "Startup failed", text: message }]);
+		try {
+			binding.setBusy(false);
+			binding.setStatus(`Startup failed: ${message}`);
+			binding.setRows([{ kind: "error", label: "Startup failed", text: message }]);
+		} catch (publishError) {
+			logger.debug("Desktop could not publish the startup failure", {
+				error: errorText(publishError),
+			});
+		}
 		reportDesktopFatal(message);
 		process.stderr.write(`error: ${message}\n`);
-		await waitForDesktopClose();
-		controller.exit(1);
-	} finally {
-		clearInterval(heartbeat);
-		controller.close();
+		return 1;
 	}
 }
 
-void run().catch(error => {
-	logger.error("Desktop worker crashed", { error: errorText(error) });
-	reportDesktopFatal(errorText(error));
-	process.exitCode = 1;
-});
+async function runWindow(init: DesktopWorkerInit & { type: "window" }): Promise<number> {
+	if (desktopClosed.aborted) return 0;
+	// Lazy by role: tabs must never load the window controller.
+	const { runDesktopWindow }: typeof WindowModule = require("./desktop-window");
+	await runDesktopWindow(init.launch);
+	return 0;
+}
+
+async function run(): Promise<number> {
+	const init = await receiveInit();
+	if (!init || desktopClosed.aborted) return 0;
+	if (init.type === "window") return await runWindow(init);
+	return await runSession(init.launch);
+}
+
+void run()
+	.then(exitWorker)
+	.catch(error => {
+		const detail = errorText(error);
+		logger.error("Desktop worker crashed", { error: detail });
+		if (!desktopClosed.aborted) reportDesktopFatal(detail);
+		process.exitCode = 1;
+		exitWorker(1);
+	});

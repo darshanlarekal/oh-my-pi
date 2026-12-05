@@ -75,7 +75,6 @@ import type {
 	TSchema,
 	UsageProvider,
 } from "@oh-my-pi/pi-ai";
-import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
 import type { KeyEvent } from "@oh-my-pi/pi-tui";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -2388,7 +2387,7 @@ export interface ExtensionAPI {
  */
 export interface ProviderConfig extends Pick<
 	ProviderConfigInput,
-	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules"
+	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules" | "oauth"
 > {
 	/** Base URL for the API endpoint. Required when defining models. */
 	baseUrl?: string;
@@ -2412,19 +2411,6 @@ export interface ProviderConfig extends Pick<
 	models?: ProviderModelConfig[];
 	/** Optional normalized usage fetcher used by AuthStorage for this provider. */
 	usage?: UsageProvider;
-	/** OAuth provider for /login support. */
-	oauth?: {
-		/** Display name in login UI. */
-		name: string;
-		/** Run the provider login flow and return credentials (or a plain API key) to persist. */
-		login(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials | string>;
-		/** Refresh expired credentials. */
-		refreshToken?(credentials: OAuthCredentials): Promise<OAuthCredentials>;
-		/** Convert credentials to an API key string for requests. */
-		getApiKey?(credentials: OAuthCredentials): string;
-		/** Optional model rewrite hook for credential-aware routing (e.g., enterprise URLs). */
-		modifyModels?(models: Model<Api>[], credentials: OAuthCredentials): Model<Api>[];
-	};
 	/**
 	 * Async factory that fetches the live model list from the provider endpoint.
 	 * Runs through the same SQLite model-cache as built-in providers (keyed by

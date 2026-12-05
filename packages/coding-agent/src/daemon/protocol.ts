@@ -17,6 +17,9 @@ export type { DaemonRestartPolicy, ProcSpec, UnitPolicy, UnitScope, UnitSnapshot
 export const DAEMON_PROTOCOL_VERSION = 1;
 /** Hidden CLI selector that runs the daemon. */
 export const DAEMON_WORKER_ARG = "__omp_worker_daemon";
+export const AUTOMATIONS_MODULE = "automations";
+export const AUTOMATIONS_MODULE_VERSION = 2;
+export const DESKTOP_PTY_CAP = "desktop-pty";
 /** `host:port`; makes the daemon listen on, and clients dial, loopback TCP instead of the local IPC endpoint. */
 export const DAEMON_TCP_ENV = "OMP_DAEMON_TCP";
 /** Runtime directory override, for smoke tests and isolated consumers. */
@@ -126,7 +129,11 @@ export type DaemonOp =
 	  }
 	| { op: "wait"; unit: UnitRef; for: "ready" | "exit"; pattern?: string; timeoutMs: number }
 	| { op: "send"; unit: UnitRef; data?: string; signal?: DaemonSignal }
-	/** Abort this connection's in-flight `wait`/follow-`logs` request. */
+	| { op: "pty-screen"; unit: UnitRef; cursor?: string }
+	| { op: "pty-change"; unit: UnitRef; change: "resize"; cols: number; rows: number }
+	| { op: "pty-change"; unit: UnitRef; change: "close" }
+	| { op: "pty-change"; unit: UnitRef; change: "rename"; label: string }
+	/** Abort this connection's in-flight wait, follow-log, or PTY screen request. */
 	| { op: "cancel"; requestId: string }
 	/** Module RPC that needs no byte stream. */
 	| { op: "call"; module: string; method: string; params?: unknown; unit?: UnitRef }
@@ -165,6 +172,12 @@ export interface DaemonLogs {
 	unit: UnitSnapshot;
 }
 
+export interface DaemonPtyScreen {
+	lines: string[];
+	cursorRow?: number;
+	cursorCol?: number;
+}
+
 /** Result of each operation, keyed by `op`. */
 export interface DaemonResults {
 	ping: { pid: number; build: string };
@@ -181,6 +194,8 @@ export interface DaemonResults {
 	logs: DaemonLogs;
 	wait: { unit: UnitSnapshot; matched: boolean; match?: string };
 	send: { unit: UnitSnapshot };
+	"pty-screen": { unit: UnitSnapshot; cursor: string; screen?: DaemonPtyScreen };
+	"pty-change": Record<string, never>;
 	cancel: { cancelled: boolean };
 	call: { result: unknown };
 	attach: { unit: UnitSnapshot };

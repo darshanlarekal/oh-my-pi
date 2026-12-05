@@ -8,7 +8,7 @@ use rune_kit::Kit;
 use rune_theme_opencode::icons;
 
 use super::{
-	State, navigation,
+	State, navigation, settings,
 	style::{UI, UI_MED, avatar},
 };
 use crate::DesktopSession;
@@ -85,6 +85,17 @@ fn projects(s: &State, kit: &Kit, wide: bool) -> El {
 				.a11y_hidden(),
 		)
 		.on_press_tx(|s: &mut State, tx| s.open_settings_from("home-settings", tx));
+	let automations = navigation::button(kit, "home-automations")
+		.size(32.0, if wide { 28.0 } else { 40.0 })
+		.center()
+		.label_static("Automations")
+		.help("Automations")
+		.child(
+			icon(&icons::OUTLINE_ROTATE_CLOCKWISE, 16.0)
+				.color(kit.c.icon_muted)
+				.a11y_hidden(),
+		)
+		.on_press_tx(|s: &mut State, tx| super::automations::open(s, tx, "home-automations"));
 	let rail = col()
 		.key("home-projects")
 		.role("navigation")
@@ -111,7 +122,15 @@ fn projects(s: &State, kit: &Kit, wide: bool) -> El {
 					.child(add),
 			)
 			.child(project_options(s, kit, true))
-			.child(settings.w_full())
+			.child(
+				row()
+					.w_full()
+					.center_y()
+					.gap(4.0)
+					.child(settings.grow(1.0))
+					.child(automations)
+					.children(settings::pairing_indicator(s, kit)),
+			)
 	} else {
 		let open = s.navigation.projects_expanded;
 		let selected = s.navigation.home_project.as_deref();
@@ -164,7 +183,15 @@ fn projects(s: &State, kit: &Kit, wide: bool) -> El {
 			})
 			.child(row().w_full().center_y().gap(4.0).child(trigger).child(add))
 			.children(open.then(|| project_options(s, kit, false)))
-			.child(row().w_full().child(settings))
+			.child(
+				row()
+					.w_full()
+					.center_y()
+					.gap(4.0)
+					.child(settings)
+					.child(automations)
+					.children(settings::pairing_indicator(s, kit)),
+			)
 	}
 }
 
@@ -312,7 +339,7 @@ fn search_field(s: &State, kit: &Kit) -> El {
 				.min_w(0.0)
 				.h(24.0)
 				.color(kit.c.text_base)
-				.placeholder("Search sessions", kit.c.text_faint)
+				.placeholder("Search sessions or paste an ID", kit.c.text_faint)
 				.caret(kit.c.text_base, kit.selection())
 				.on_edit(|s: &mut State| &mut s.navigation.query)
 				.on_input_change(|_: &mut State, tx| tx.scroll_to_instant(SESSIONS, 0.0, 0.0))
@@ -357,8 +384,9 @@ fn search_field(s: &State, kit: &Kit) -> El {
 }
 
 fn filtered<'a>(s: &'a State, query: &'a str) -> impl Iterator<Item = (usize, &'a DesktopSession)> {
+	let exact_id = navigation::saved_session_by_id(s, query);
 	let selected = s.navigation.home_project.as_deref();
-	let project_matches: HashSet<_> = if query.is_empty() {
+	let project_matches: HashSet<_> = if query.is_empty() || exact_id.is_some() {
 		HashSet::new()
 	} else {
 		s.workspace
@@ -376,8 +404,16 @@ fn filtered<'a>(s: &'a State, query: &'a str) -> impl Iterator<Item = (usize, &'
 		.sessions
 		.iter()
 		.enumerate()
-		.filter(move |(_, session)| {
-			selected.is_none_or(|path| path == session.project_path)
+		.filter(move |(index, session)| {
+			if let Some(exact) = exact_id {
+				return *index == exact;
+			}
+			let archived = s.navigation.home_archived;
+			(if archived {
+				session.archived
+			} else {
+				!query.is_empty() || !session.archived
+			}) && selected.is_none_or(|path| path == session.project_path)
 				&& (query.is_empty()
 					|| project_matches.contains(session.project_path.as_str())
 					|| (session.project_path.is_empty() && unknown_matches)
@@ -415,6 +451,21 @@ fn sessions_column(s: &State, kit: &Kit, compact: bool) -> El {
 				.center_y()
 				.gap(8.0)
 				.child(search_field(s, kit).grow(1.0).shrink().min_w(0.0))
+				.child(
+					navigation::button(kit, "home-global-search")
+						.size(36.0, 36.0)
+						.center()
+						.label_static("Search all session servers")
+						.help("Search all session servers")
+						.child(
+							icon(&icons::MAGNIFYING_GLASS, 16.0)
+								.color(kit.c.icon_muted)
+								.a11y_hidden(),
+						)
+						.on_press_tx(|s: &mut State, tx| {
+							super::commands::open_sessions(s, tx, "home-global-search")
+						}),
+				)
 				.child(navigation::transition_button(
 					navigation::button(kit, "home-new")
 						.h(36.0)
@@ -434,7 +485,44 @@ fn sessions_column(s: &State, kit: &Kit, compact: bool) -> El {
 						)
 						.on_press_tx(navigation::new_session),
 					s,
-				)),
+				))
+				.child(
+					navigation::button(kit, "home-archive-filter")
+						.h(36.0)
+						.px(8.0)
+						.gap(7.0)
+						.label_static("Archived sessions")
+						.help(if s.navigation.home_archived {
+							"Show active sessions"
+						} else {
+							"Show archived sessions"
+						})
+						.checked(s.navigation.home_archived)
+						.fill(if s.navigation.home_archived {
+							kit.c.layer_01
+						} else {
+							kit.c.bg_base
+						})
+						.child(
+							icon(&icons::ARCHIVE, 16.0)
+								.color(kit.c.icon_muted)
+								.a11y_hidden(),
+						)
+						.child(
+							text("Archived")
+								.font(UI)
+								.color(if s.navigation.home_archived {
+									kit.c.text_base
+								} else {
+									kit.c.text_muted
+								})
+								.a11y_hidden(),
+						)
+						.on_press_tx(|s: &mut State, tx| {
+							s.navigation.home_archived = !s.navigation.home_archived;
+							tx.scroll_to_instant(SESSIONS, 0.0, 0.0);
+						}),
+				),
 		)
 		.children((!s.status.is_empty() && s.status != "Starting…").then(|| {
 			text(s.status.as_str())
@@ -454,6 +542,8 @@ fn sessions_column(s: &State, kit: &Kit, compact: bool) -> El {
 			"Loading sessions…"
 		} else if !query.is_empty() {
 			"No sessions match your search."
+		} else if s.navigation.home_archived {
+			"No archived sessions in this project."
 		} else if s.navigation.home_project.is_some() {
 			"No saved sessions in this project. Start a new session to begin."
 		} else {
@@ -480,7 +570,7 @@ fn sessions_column(s: &State, kit: &Kit, compact: bool) -> El {
 				move |s: &State, index| {
 					Cow::Owned(match keys[index] {
 						Line::Group(i) => format!("home-group:{}", s.workspace.sessions[i].group),
-						Line::Session(i) => session_key(&s.workspace.sessions[i].id),
+						Line::Session(i) => format!("home-row:{}", s.workspace.sessions[i].id),
 					})
 				},
 				move |s: &State, index| match lines[index] {
@@ -521,9 +611,8 @@ fn session_key(id: &str) -> String {
 }
 
 fn focus_session(tx: &mut Tx, id: &str) {
-	let key = session_key(id);
-	tx.scroll_into_view(&key);
-	tx.focus_when_shown(key, true);
+	tx.scroll_into_view(format!("home-row:{id}"));
+	tx.focus_when_shown(session_key(id), true);
 }
 
 fn session_keypress(
@@ -559,17 +648,27 @@ fn group_label(label: &str, kit: &Kit) -> El {
 
 fn session_row(s: &State, kit: &Kit, session: &DesktopSession) -> El {
 	let project = navigation::project_label(s, &session.project_path);
+	let active = s.workspace.active_session_id == session.id;
 	let id = session.id.clone();
-	let item = navigation::button(kit, session_key(&id))
+	let item_key = session_key(&id);
+	let meta = if session.pinned {
+		if session.archived {
+			format!("{project}, pinned, archived")
+		} else {
+			format!("{project}, pinned")
+		}
+	} else if session.archived {
+		format!("{project}, archived")
+	} else {
+		project.to_owned()
+	};
+	let item = navigation::button(kit, item_key.clone())
 		.h(40.0)
 		.w_full()
+		.min_w(0.0)
 		.px(12.0)
 		.gap(6.0)
-		.label(if session.project_path.is_empty() {
-			format!("{}, {project}", session.label)
-		} else {
-			format!("{}, {project}, {}", session.label, session.project_path)
-		})
+		.label(format!("{}, {meta}", session.label))
 		.help(if session.project_path.is_empty() {
 			format!("{}\n{project}", session.label)
 		} else {
@@ -578,22 +677,93 @@ fn session_row(s: &State, kit: &Kit, session: &DesktopSession) -> El {
 		.child(avatar(kit, project))
 		.child(
 			text(session.label.as_str())
-				.font(HOME_MED)
-				.color(kit.c.text_base)
+				.font(if active { HOME_MED } else { HOME })
+				.color(if session.archived && !active {
+					kit.c.text_muted
+				} else {
+					kit.c.text_base
+				})
 				.min_w(0.0)
 				.shrink()
 				.truncate()
 				.a11y_hidden(),
 		)
 		.child(
-			text(project)
+			text(meta)
 				.font(HOME)
 				.color(kit.c.text_muted)
-				.max_w(160.0)
+				.max_w(140.0)
 				.shrink()
 				.truncate()
 				.a11y_hidden(),
-		);
-	navigation::transition_button(item, s)
-		.on_press_tx(move |s: &mut State, tx| navigation::resume(s, tx, &id))
+		)
+		.children(session.pinned.then(|| {
+			icon(&icons::CHECK, 14.0)
+				.color(kit.c.icon_muted)
+				.help("Pinned")
+				.a11y_hidden()
+		}))
+		.children(session.archived.then(|| {
+			icon(&icons::ARCHIVE, 14.0)
+				.color(kit.c.icon_muted)
+				.help("Archived")
+				.a11y_hidden()
+		}));
+	let press_id = id.clone();
+	let press_title = session.label.clone();
+	let press_anchor = item_key.clone();
+	let press_return = item_key.clone();
+	let main = navigation::transition_button(item, s)
+		.on_secondary_press(move |s: &mut State, press, tx| {
+			navigation::open_session_menu(
+				s,
+				tx,
+				&press_id,
+				&press_title,
+				press_anchor.clone(),
+				Some((press.x, press.y)),
+				&press_return,
+			);
+		})
+		.on_press_tx(move |s: &mut State, tx| navigation::resume(s, tx, &id));
+	let menu_id = session.id.clone();
+	let menu_title = if active && !s.workspace.title.trim().is_empty() {
+		s.workspace.title.clone()
+	} else {
+		session.label.clone()
+	};
+	let menu_anchor = item_key.clone();
+	let menu_return = item_key;
+	row()
+		.key(format!("home-row:{}", session.id))
+		.w_full()
+		.h(40.0)
+		.gap(2.0)
+		.center_y()
+		.child(main.grow(1.0).min_w(0.0))
+		.child(
+			navigation::button(kit, format!("home-session-menu:{}", session.id))
+				.size(28.0, 28.0)
+				.center()
+				.label_static("Session actions")
+				.help("Session actions")
+				.has_popup(rune::HasPopup::Menu)
+				.child(
+					icon(&icons::OUTLINE_DOTS, 16.0)
+						.color(kit.c.icon_muted)
+						.a11y_hidden(),
+				)
+				.on_press_tx(move |s: &mut State, tx| {
+					let point = tx.press_point().map(|p| (p.window_x, p.window_y));
+					navigation::open_session_menu(
+						s,
+						tx,
+						&menu_id,
+						&menu_title,
+						menu_anchor.clone(),
+						point,
+						&menu_return,
+					);
+				}),
+		)
 }

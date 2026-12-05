@@ -564,6 +564,60 @@ function inheritedPrefixEnd(marker: string | undefined, entries: readonly Sessio
 	return end;
 }
 
+/**
+ * Entries a fork keeps when it cuts at the user prompt `throughEntryId`: the source's
+ * active-leaf path through that prompt, inclusive. Label entries on the path are
+ * replaced by fresh labels for the kept targets, as {@link SessionManager.createBranchedSession}
+ * does, so labels set off the path still apply. Throws {@link ForkEntryTargetError} for
+ * an absent, off-branch, or non-prompt target; callers must not fall back to a full fork.
+ */
+function forkCutThrough(
+	entries: readonly SessionEntry[],
+	throughEntryId: string,
+): { kept: SessionEntry[]; labels: LabelEntry[] } {
+	const index = new SessionEntryIndex();
+	index.rebuild(entries);
+	const branch = index.pathTo();
+	const at = branch.findIndex(entry => entry.id === throughEntryId);
+	if (at < 0) throw new ForkEntryTargetError(throughEntryId, index.has(throughEntryId) ? "off-branch" : "missing");
+	if (!isUserRequestEntry(branch[at]!)) throw new ForkEntryTargetError(throughEntryId, "not-user-prompt");
+
+	const kept: SessionEntry[] = [];
+	let parentId: string | null = null;
+	for (const entry of branch.slice(0, at + 1)) {
+		if (entry.type === "label") {
+			// Labels are rebuilt from the resolved map below; splice the chain around them.
+			continue;
+		}
+		// Every kept entry lies on the active path, so a captured late-usage leaf no longer applies.
+		const continuesChain = entry.parentId === parentId;
+		kept.push(
+			continuesChain && entry.activeLeafId === undefined ? entry : { ...entry, parentId, activeLeafId: undefined },
+		);
+		parentId = entry.id;
+	}
+	const keptIds = new Set(kept.map(entry => entry.id));
+	const usedIds = new Set(keptIds);
+	const labels: LabelEntry[] = [];
+	for (const [targetId, label] of index.labelsInEffect()) {
+		if (!keptIds.has(targetId)) continue;
+		const id = generateId(usedIds);
+		usedIds.add(id);
+		const entry: LabelEntry = {
+			type: "label",
+			id,
+			parentId,
+			timestamp: nowIso(),
+			runtime: currentRuntimeIdentity(),
+			targetId,
+			label,
+		};
+		labels.push(entry);
+		parentId = entry.id;
+	}
+	return { kept, labels };
+}
+
 function isAssistantEntry(entry: SessionEntry): boolean {
 	return entry.type === "message" && entry.message.role === "assistant";
 }
@@ -1084,6 +1138,27 @@ export class ForkSourceNotFoundError extends Error {
 }
 
 /**
+ * Thrown by {@link SessionManager.forkFrom} when `throughEntryId` cannot be a fork cut:
+ * the entry is absent, is not on the source's active branch, or is not a user prompt.
+ * A rejected point is never widened into a whole-session fork.
+ */
+export class ForkEntryTargetError extends Error {
+	readonly reason: "missing" | "off-branch" | "not-user-prompt";
+
+	constructor(entryId: string, reason: "missing" | "off-branch" | "not-user-prompt") {
+		super(
+			reason === "missing"
+				? `Session has no entry "${entryId}".`
+				: reason === "off-branch"
+					? `Entry "${entryId}" is not on the session's active branch.`
+					: `Entry "${entryId}" is not a user prompt.`,
+		);
+		this.name = "ForkEntryTargetError";
+		this.reason = reason;
+	}
+}
+
+/**
  * Stores and navigates an append-only conversation journal.
  *
  * A session is a JSONL file: one header line followed by entries. Entries form a
@@ -1379,6 +1454,18 @@ export class SessionManager {
 		this.#claimSession();
 		const claim = this.#sessionClaim;
 		return claim !== undefined && claim.sessionId === this.#sessionId && claim.release === undefined;
+	}
+
+	/** Reserve the current journal for a turn that must not fork to another file. */
+	claimExactJournal(): boolean {
+		const file = this.#sessionFile;
+		if (!this.#persist || !file || !this.#storage.claimSession) return false;
+		const sessionId = this.#sessionId;
+		const release = this.#storage.claimSession(sessionId, file, { requireLock: true });
+		if (!release) return false;
+		this.#sessionClaim?.release?.();
+		this.#sessionClaim = { sessionId, release };
+		return true;
 	}
 
 	/**
@@ -4680,6 +4767,12 @@ export class SessionManager {
 	 * auto-named `<timestamp>_<id>.jsonl` in `sessionDir`). Artifacts are copied
 	 * recursively by default; nested agents that deliberately share their parent's
 	 * artifact root may disable this with `copyArtifacts: false`.
+	 *
+	 * `options.throughEntryId` forks through one persisted user prompt instead of
+	 * the whole transcript: the new file holds the source's active-leaf path up to
+	 * and including that prompt, with no replies or off-branch entries after it.
+	 * The point must be an entry on that path recognized as a user turn; otherwise
+	 * {@link ForkEntryTargetError} is thrown and nothing is written.
 	 */
 	static async forkFrom(
 		sourcePath: string,
@@ -4692,6 +4785,8 @@ export class SessionManager {
 			sessionFile?: string;
 			resetInheritedCost?: boolean;
 			repairInterruptedTail?: boolean;
+			/** Persisted user-prompt entry to fork through, inclusive. */
+			throughEntryId?: string;
 		},
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
@@ -4711,9 +4806,15 @@ export class SessionManager {
 		await resolveBlobRefsInEntries(sourceEntries, manager.#blobs);
 
 		const sourceHeader = sourceEntries.find(entry => entry.type === "session") as SessionHeader | undefined;
-		const history = sourceEntries.filter(entry => entry.type !== "session") as SessionEntry[];
+		let history = sourceEntries.filter(entry => entry.type !== "session") as SessionEntry[];
 		normalizeLoadedUsage(history);
 		if (options?.resetInheritedCost) SessionManager.#resetInheritedUsageCost(history);
+		// A prompt fork keeps only its cut path; labels in effect for it and the
+		// inherited marker are resolved against the full loaded journal.
+		const sourceHistory = history;
+		const cut =
+			options?.throughEntryId === undefined ? undefined : forkCutThrough(sourceHistory, options.throughEntryId);
+		if (cut) history = [...cut.kept, ...cut.labels];
 		manager.#resetToNewSession(
 			{
 				parentSession: sourceHeader?.id,
@@ -4726,8 +4827,14 @@ export class SessionManager {
 		manager.#header.titleSource = sourceHeader?.titleSource;
 		// A reset makes everything copied the parent's; a plain copy keeps the source's own inherited prefix.
 		manager.#header.inheritedThroughEntryId = options?.resetInheritedCost
-			? history.at(-1)?.id
-			: inheritedPrefixEnd(sourceHeader?.inheritedThroughEntryId, history);
+			? (cut ? cut.kept : history).at(-1)?.id
+			: cut
+				? inheritedMarkerWithin(
+						cut.kept,
+						sourceHistory,
+						inheritedPrefixEnd(sourceHeader?.inheritedThroughEntryId, sourceHistory),
+					)
+				: inheritedPrefixEnd(sourceHeader?.inheritedThroughEntryId, sourceHistory);
 		manager.#additionalDirectories = (sourceHeader?.additionalDirectories ?? []).filter(d => d !== path.resolve(cwd));
 		manager.#header.additionalDirectories =
 			manager.#additionalDirectories.length > 0 ? manager.#additionalDirectories : undefined;
@@ -4738,7 +4845,8 @@ export class SessionManager {
 		manager.#entries = history;
 		manager.#index.rebuild(history);
 		manager.sanitizeLoadedOpenAIResponsesReplayMetadata();
-		if (options?.repairInterruptedTail) {
+		// A prompt cut is exact: synthesizing results for a pending call would add records after it.
+		if (options?.repairInterruptedTail && !cut) {
 			SessionManager.#repairForkedInterruptedTail(history, manager.#index.pathTo());
 			manager.#index.rebuild(history);
 		}
@@ -4851,6 +4959,35 @@ export class SessionManager {
 			newSession: { parentSession: options?.parentSession },
 		});
 		return manager;
+	}
+
+	/** Take the writer lease before loading history. A busy journal returns undefined, not a fork. */
+	static async tryOpenForWrite(
+		file: string,
+		options: { sessionId?: string; sessionDir?: string; suppressBreadcrumb?: boolean } = {},
+	): Promise<SessionManager | undefined> {
+		const sessionId = await readSessionHeaderId(file);
+		if (!sessionId || (options.sessionId !== undefined && sessionId !== options.sessionId)) {
+			throw new Error("The saved chat is missing or has been replaced.");
+		}
+		const storage = new FileSessionStorage();
+		const release = storage.claimSession(sessionId, file, { requireLock: true });
+		if (!release) return undefined;
+		try {
+			const manager = await SessionManager.open(file, options.sessionDir, storage, {
+				throwIfMissing: true,
+				suppressBreadcrumb: options.suppressBreadcrumb,
+			});
+			if (manager.getSessionId() !== sessionId) {
+				await manager.close();
+				throw new Error("The saved chat was replaced while opening it.");
+			}
+			manager.#sessionClaim = { sessionId, release };
+			return manager;
+		} catch (error) {
+			release();
+			throw error;
+		}
 	}
 
 	/**

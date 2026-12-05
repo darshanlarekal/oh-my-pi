@@ -141,6 +141,66 @@ async function lastTick(client: DaemonClient, id: string): Promise<number> {
 }
 
 describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
+	it("restores a named desktop PTY and its output, but never saves the launch environment", async () => {
+		const first = await daemonClient();
+		const scope = { kind: "session", id: "test-desktop" } as const;
+		const { unit } = await first.open({
+			kind: "proc",
+			scope,
+			key: "shell-test",
+			lease: false,
+			policy: { hold: "persist", survive: "exec", restart: "no" },
+			proc: {
+				application: "/bin/sh",
+				args: ["-s"],
+				cwd: harness.dir,
+				pty: true,
+				terminal: { cols: 80, rows: 24 },
+				env: { PATH: "/usr/bin:/bin", OMP_TEST_TERMINAL_SECRET: "unpersisted-test-secret" },
+			},
+		});
+		harness.track(first.welcome.daemon.pid, ...unit.pids);
+		const expectLine = (client: DaemonClient, expected: string) =>
+			waitFor(async () => {
+				const { screen } = await client.request({ op: "pty-screen", unit: unit.id });
+				return screen?.lines.includes(expected);
+			}, `the rendered line ${expected}`);
+		await first.request({ op: "pty-change", unit: unit.id, change: "rename", label: "Build shell" });
+		await first.request({ op: "pty-change", unit: unit.id, change: "resize", cols: 93, rows: 14 });
+		await first.request({
+			op: "send",
+			unit: unit.id,
+			data: "n=41; stty size; test -n \"$OMP_TEST_TERMINAL_SECRET\" && printf '\\033[31mready-yes\\033[0m\\n'\r",
+		});
+		await expectLine(first, "14 93");
+		await expectLine(first, "ready-yes");
+		const after = await upgradeToNewer();
+		try {
+			const { proc, unit: resumed } = await after.request({ op: "describe", unit: unit.id });
+			expect(resumed).toMatchObject({
+				label: "Build shell",
+				state: "running",
+				pids: unit.pids,
+				generation: unit.generation,
+			});
+			expect(proc?.env.OMP_TEST_TERMINAL_SECRET).toBeUndefined();
+			await expectLine(after, "ready-yes");
+			await after.request({ op: "send", unit: unit.id, data: "printf 'count=%s\\n' \"$((n+1))\"\r" });
+			await expectLine(after, "count=42");
+			await after.request({ op: "shutdown" });
+		} finally {
+			after.close();
+		}
+		await waitFor(() => !isAlive(first.welcome.daemon.pid), "the old daemon to exit");
+		const cold = await daemonClient();
+		harness.track(cold.welcome.daemon.pid);
+		const history = await cold.request({ op: "pty-screen", unit: unit.id });
+		expect(history.unit.state).toBe("exited");
+		expect(history.screen?.lines).toContain("count=42");
+		await cold.request({ op: "pty-change", unit: unit.id, change: "close" });
+		expect((await cold.request({ op: "list", scope, kind: "proc" })).units).toEqual([]);
+	}, 30_000);
+
 	it("keeps exec-surviving units, their state and logs across an upgrade, loses and repeats no streamed output, and never downgrades", async () => {
 		const client = await daemonClient();
 		const daemonPid = client.welcome.daemon.pid;

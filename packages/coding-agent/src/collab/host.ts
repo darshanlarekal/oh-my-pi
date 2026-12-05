@@ -22,6 +22,7 @@ import type {
 	SessionEntry as WireSessionEntry,
 } from "@oh-my-pi/pi-wire";
 import type { InteractiveModeContext } from "../modes/types";
+import type { CollabStatus } from "../modes/view-model/status-line/types";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
@@ -232,6 +233,66 @@ export interface CollabHostOptions {
 	 * `stop()`. Teardown has already begun; the owner may start a successor.
 	 */
 	onEnded?: () => void;
+	/**
+	 * Admit at most one guest for the life of this room. The first successful
+	 * hello wins; every later peer is refused without a welcome or snapshot,
+	 * and broadcasts are addressed only to admitted peers so a refused peer
+	 * never receives session data. A paired desktop uses this for its one-use
+	 * invitation.
+	 */
+	singleGuest?: boolean;
+	/**
+	 * Epoch-ms instant after which no new guest is admitted. A guest admitted
+	 * before it stays connected; the invitation expires, not the session.
+	 */
+	expiresAt?: number;
+	/**
+	 * Publish this room to the local discovery registry. Default true. A
+	 * single-use desktop invitation sets false so `omp collab list` can never
+	 * hand out a reusable link for it.
+	 */
+	publishRegistry?: boolean;
+	/**
+	 * Called after the joined-guest set changes: a hello was admitted, a peer
+	 * left or was shed, the relay recreated the room, or teardown cleared it.
+	 * `undefined` means no guest is joined. Owners must not call back into the
+	 * host synchronously; defer a `stop()` to a microtask.
+	 */
+	onGuestChange?: (guest: CollabGuestState | undefined) => void;
+}
+
+/** One joined guest, as {@link CollabHostOptions.onGuestChange} reports it. */
+export interface CollabGuestState {
+	name: string;
+	canWrite: boolean;
+}
+
+/**
+ * The status-line slice a host uses. Narrower than the interactive
+ * `StatusLineModel`: a desktop pairing host has no footer, but still reports
+ * the same context numbers guests render.
+ */
+export interface CollabHostStatusLine {
+	facts(): { context: { tokens: number; window: number } };
+	setCollabStatus(status: CollabStatus | null): void;
+}
+
+/**
+ * The host's dependency on its owning mode, narrowed to the fields it reads or
+ * writes. `InteractiveModeContext` satisfies it structurally; a desktop
+ * composition can supply the same fields without pretending to be an
+ * interactive terminal.
+ */
+export interface CollabHostContext {
+	session: InteractiveModeContext["session"];
+	sessionManager: InteractiveModeContext["sessionManager"];
+	settings: InteractiveModeContext["settings"];
+	showStatus: InteractiveModeContext["showStatus"];
+	statusLine: CollabHostStatusLine;
+	updatePendingMessagesDisplay?: () => void;
+	eventBus?: InteractiveModeContext["eventBus"];
+	subagentEventBus?: InteractiveModeContext["subagentEventBus"];
+	collabHost?: CollabHost;
 }
 
 /**
@@ -259,7 +320,7 @@ export class CollabRelayUnavailableError extends Error {
 }
 
 export class CollabHost {
-	#ctx: InteractiveModeContext;
+	#ctx: CollabHostContext;
 	#socket: CollabSocket | null = null;
 	#link = "";
 	#webLink = "";
@@ -272,7 +333,15 @@ export class CollabHost {
 	readonly #generation: number;
 	readonly #guestActionsReady: () => boolean;
 	readonly #onEnded: (() => void) | undefined;
+	readonly #onGuestChange: ((guest: CollabGuestState | undefined) => void) | undefined;
 	readonly #access: CollabAccess;
+	/** One-use invitation: only the first successful hello is admitted. */
+	readonly #singleGuest: boolean;
+	/** Join deadline for a one-use invitation; an admitted guest outlives it. */
+	readonly #expiresAt: number | undefined;
+	readonly #publishRegistry: boolean;
+	/** Whether a guest has been admitted to a one-use invitation. */
+	#guestAdmitted = false;
 	#relayConnected = false;
 	#registryPublication: CollabHostPublication | null = null;
 	/** Publication still being created; teardown awaits and withdraws it. */
@@ -315,13 +384,17 @@ export class CollabHost {
 	/** Bumped on every `message_start`; keys a streaming message's superseding updates. */
 	#messageSeq = 0;
 
-	constructor(ctx: InteractiveModeContext, options: CollabHostOptions = {}) {
+	constructor(ctx: CollabHostContext, options: CollabHostOptions = {}) {
 		this.#ctx = ctx;
 		this.#instanceId = options.instanceId ?? randomBytes(8).toString("hex");
 		this.#generation = options.generation ?? 1;
 		this.#access = options.access ?? "control";
 		this.#guestActionsReady = options.guestActionsReady ?? (() => true);
 		this.#onEnded = options.onEnded;
+		this.#onGuestChange = options.onGuestChange;
+		this.#singleGuest = options.singleGuest === true;
+		this.#expiresAt = options.expiresAt;
+		this.#publishRegistry = options.publishRegistry !== false;
 		// The room mirrors the session that is active when it is created; the
 		// frame guard and the registry snapshot compare against this from then on.
 		this.#sessionId = ctx.sessionManager.getSessionId();
@@ -610,7 +683,7 @@ export class CollabHost {
 						// supersedes any still queued for the same subagent (as message_update does):
 						// a busy host's subagents can't fill the queue behind a slow welcome.
 						const key = channel === TASK_SUBAGENT_PROGRESS_CHANNEL ? progressKey(data) : undefined;
-						if (key) this.#socket?.sendLatest(key, { t: "bus", channel, data });
+						if (key) this.#sendLatest(key, { t: "bus", channel, data });
 						else this.#send({ t: "bus", channel, data });
 					}),
 				);
@@ -630,7 +703,7 @@ export class CollabHost {
 					// (PR #11999 review). Notices never enter agent state.
 					this.#send({ t: "event", event: oversizedEntryNotice(entry.type) });
 				}
-				this.#socket?.send(encodeEntryFrame(bounded.json));
+				this.#send(encodeEntryFrame(bounded.json));
 			}
 			// Model/thinking/title changes land as entries while idle; refresh
 			// guest state promptly (debounce + JSON diff dedupe).
@@ -642,32 +715,39 @@ export class CollabHost {
 		// succeeded. Publication failure warns but never breaks hosting (#6099).
 		// The in-flight task is tracked so a stop() that overtakes it withdraws
 		// the result before resolving: a successor room reuses this endpoint.
-		const publishing = publishCollabHost(this.#registrySource(), { instanceId: this.#instanceId }).then(
-			publication => publication,
-			err => {
-				logger.warn("Collab host registry publication failed", { error: String(err) });
-				this.#ctx.showStatus("Collab host discovery unavailable (omp collab list will not show this session)", {
-					dim: true,
-				});
-				return null;
-			},
-		);
-		this.#pendingPublication = publishing;
-		const publication = await publishing;
-		this.#pendingPublication = null;
-		if (this.ending) {
-			// stop() began, or the relay closed fatally, while publication was in
-			// flight: withdraw it here too (close is idempotent) and refuse to
-			// finish startup instead of installing a dead host that stays discoverable.
-			if (publication) {
-				await publication
-					.close()
-					.catch(err => logger.warn("Collab host registry withdrawal failed", { error: String(err) }));
+		// A one-use pairing invitation opts out: the registry must never hand
+		// out a reusable link for a room that admits one guest.
+		if (this.#publishRegistry) {
+			const publishing = publishCollabHost(this.#registrySource(), { instanceId: this.#instanceId }).then(
+				publication => publication,
+				err => {
+					logger.warn("Collab host registry publication failed", { error: String(err) });
+					this.#ctx.showStatus("Collab host discovery unavailable (omp collab list will not show this session)", {
+						dim: true,
+					});
+					return null;
+				},
+			);
+			this.#pendingPublication = publishing;
+			const publication = await publishing;
+			this.#pendingPublication = null;
+			if (this.ending) {
+				// stop() began, or the relay closed fatally, while publication was in
+				// flight: withdraw it here too (close is idempotent) and refuse to
+				// finish startup instead of installing a dead host that stays discoverable.
+				if (publication) {
+					await publication
+						.close()
+						.catch(err => logger.warn("Collab host registry withdrawal failed", { error: String(err) }));
+				}
+				if (this.#stopping) throw new CollabHostStoppedError("collab host stopped during startup");
+				throw new Error("relay connection closed during startup");
 			}
+			this.#registryPublication = publication;
+		} else if (this.ending) {
 			if (this.#stopping) throw new CollabHostStoppedError("collab host stopped during startup");
 			throw new Error("relay connection closed during startup");
 		}
-		this.#registryPublication = publication;
 	}
 
 	/**
@@ -695,7 +775,12 @@ export class CollabHost {
 			socket.discardPendingSends();
 			// Sealing is asynchronous; without the flush the goodbye would still be
 			// in the send chain when #teardown closes the socket and drops it.
-			socket.send({ t: "bye", reason });
+			const goodbye: CollabFrame = { t: "bye", reason };
+			if (this.#singleGuest) {
+				for (const peerId of this.#peers.keys()) socket.send(goodbye, peerId);
+			} else {
+				socket.send(goodbye);
+			}
 			await socket.flush();
 		}
 		await this.#teardown();
@@ -741,6 +826,7 @@ export class CollabHost {
 		for (const pending of this.#pendingUi.values()) pending.settle({ kind: "unavailable" });
 		this.#pendingUi.clear();
 		this.#peers.clear();
+		this.#notifyGuestChange();
 		this.#socket?.close();
 		this.#socket = null;
 		this.#ctx.statusLine.setCollabStatus(null);
@@ -821,16 +907,46 @@ export class CollabHost {
 	 * final goodbye. Pre-serialized broadcasts gate on {@link #broadcastAllowed},
 	 * which applies the same liveness/session checks.
 	 */
-	#send(frame: CollabFrame, toPeer = 0): void {
+	#send(frame: CollabFrame | EncodedFrame, toPeer = 0): void {
 		// Ending an existing dialog contains only its old-room request ID, never
 		// current-session data. Do not strand guests if it settles during a
 		// provisional /resume that later rolls back. All other traffic stays gated.
 		if (this.#sendSuppressed(frame)) return;
-		this.#socket?.send(frame, toPeer);
+		const socket = this.#socket;
+		if (!socket) return;
+		// A one-use room addresses admitted peers explicitly: the relay still
+		// forwards a peer-id-0 frame to a refused guest, which never received a
+		// welcome and must not receive session data either.
+		if (toPeer === 0 && this.#singleGuest) {
+			for (const peerId of this.#peers.keys()) socket.send(frame, peerId);
+			return;
+		}
+		socket.send(frame, toPeer);
 	}
 
-	#sendSuppressed(frame: CollabFrame): boolean {
+	#sendSuppressed(frame: CollabFrame | EncodedFrame): boolean {
+		if (typeof frame === "string") return this.ending || !this.#sessionStillCurrent();
 		return this.ending || (!this.#sessionStillCurrent() && frame.t !== "ui-request-end");
+	}
+
+	/** Queue a cumulative frame, superseding the previous one under `key` for each admitted peer. */
+	#sendLatest(key: string, frame: CollabFrame | EncodedFrame): void {
+		if (this.#sendSuppressed(frame)) return;
+		if (this.#singleGuest) {
+			for (const peerId of this.#peers.keys()) this.#socket?.sendLatest(key, frame, peerId);
+			return;
+		}
+		this.#socket?.sendLatest(key, frame);
+	}
+
+	/** Queue a frame carrying no replica state; it is dropped under pressure instead of shedding a peer. */
+	#advisory(frame: CollabFrame | EncodedFrame): void {
+		if (this.#sendSuppressed(frame)) return;
+		if (this.#singleGuest) {
+			for (const peerId of this.#peers.keys()) this.#socket?.broadcastAdvisory(frame, peerId);
+			return;
+		}
+		this.#socket?.broadcastAdvisory(frame);
 	}
 
 	/**
@@ -840,7 +956,26 @@ export class CollabHost {
 	 */
 	#broadcast(frame: CollabFrame, advisory = false): boolean {
 		if (this.#stopped || !this.#socket || this.#sendSuppressed(frame)) return false;
+		if (this.#singleGuest) {
+			let admitted = false;
+			for (const peerId of this.#peers.keys()) {
+				const ok = advisory ? this.#socket.broadcastAdvisory(frame, peerId) : this.#socket.send(frame, peerId);
+				if (ok) admitted = true;
+			}
+			return admitted;
+		}
 		return advisory ? this.#socket.broadcastAdvisory(frame) : this.#socket.send(frame);
+	}
+
+	/**
+	 * Report the current joined guest to the owner. Only the first peer is
+	 * meaningful to a one-use invitation; legacy rooms ignore the callback.
+	 */
+	#notifyGuestChange(): void {
+		const callback = this.#onGuestChange;
+		if (!callback) return;
+		const guest = this.#peers.values().next().value;
+		callback(guest ? { name: guest.name, canWrite: guest.canWrite } : undefined);
 	}
 
 	/**
@@ -862,10 +997,13 @@ export class CollabHost {
 		// Each update carries the whole message so far, so a newer one supersedes
 		// any still queued for the same message (#16956). Keyed per message so the
 		// last update of one message is never superseded by the next one's.
-		const socket = this.#socket;
-		if (event.type === "notice") socket?.broadcastAdvisory(frame);
-		else if (event.type === "message_update") socket?.sendLatest(`message_update:${this.#messageSeq}`, frame);
-		else socket?.send(frame);
+		if (event.type === "notice") {
+			this.#advisory(frame);
+		} else if (event.type === "message_update") {
+			this.#sendLatest(`message_update:${this.#messageSeq}`, frame);
+		} else {
+			this.#send(frame);
+		}
 	}
 
 	#handleFrame(frame: CollabFrame, fromPeer: number): void {
@@ -964,10 +1102,21 @@ export class CollabHost {
 			);
 			return;
 		}
+		const registered = this.#peers.get(fromPeer);
+		// A re-hello from an already admitted peer (reconnect/resync) is always
+		// allowed; only a new peer can be refused. Refusal happens before any
+		// snapshot work, so an expired or used invitation never receives data.
+		if (!registered && this.#expiresAt !== undefined && Date.now() >= this.#expiresAt) {
+			this.#send({ t: "error", message: "This pairing invitation has expired." }, fromPeer);
+			return;
+		}
+		if (!registered && this.#singleGuest && this.#guestAdmitted) {
+			this.#send({ t: "error", message: "This pairing invitation was already used." }, fromPeer);
+			return;
+		}
 		const cleanName = name.trim().slice(0, 64) || `guest-${fromPeer}`;
 		const canWrite = this.#verifyWriteToken(writeToken);
 		const firstPeer = this.#peers.size === 0;
-		const registered = this.#peers.get(fromPeer);
 		this.#peers.set(fromPeer, { name: cleanName, canWrite });
 
 		const socket = this.#socket;
@@ -1017,6 +1166,7 @@ export class CollabHost {
 			// A hello without the write token demotes the peer; it can no longer answer.
 			this.#dropAskRecipient(fromPeer);
 		}
+		if (!registered && this.#singleGuest) this.#guestAdmitted = true;
 		this.#ctx.session.emitNotice(
 			"info",
 			`${cleanName} joined the collab session${canWrite ? "" : " (read-only)"}`,
@@ -1024,6 +1174,7 @@ export class CollabHost {
 		);
 		this.#updateStatusSegment();
 		this.#scheduleStateBroadcast();
+		this.#notifyGuestChange();
 	}
 
 	/**
@@ -1207,12 +1358,22 @@ export class CollabHost {
 			this.#rejectReadOnly("prompting", fromPeer);
 			return;
 		}
+		// Re-check at dispatch: a relay frame can be queued while a session
+		// switch is committing, and an authenticated writer must never steer a
+		// session this room does not mirror.
+		if (!this.#guestTrafficAllowed()) {
+			this.#send(
+				{ t: "error", message: "This chat changed on the host. Rejoin the pairing session and resend the prompt." },
+				fromPeer,
+			);
+			return;
+		}
 		const name = peer.name;
 		const content: string | (TextContent | ImageContent)[] =
 			images && images.length > 0 ? [{ type: "text", text }, ...images] : text;
 		const details: CollabPromptDetails = { from: name };
 		if (this.#ctx.session.isStreaming) {
-			this.#ctx.updatePendingMessagesDisplay();
+			this.#ctx.updatePendingMessagesDisplay?.();
 			this.#scheduleStateBroadcast();
 		}
 		this.#ctx.session
@@ -1230,8 +1391,10 @@ export class CollabHost {
 				if (dispatched === false) return this.#notifyPromptDropped(fromPeer);
 			})
 			.catch(err => {
-				logger.warn("collab guest prompt failed", { error: String(err) });
-				this.#send({ t: "error", message: `prompt failed: ${String(err)}` }, fromPeer);
+				// Guest-visible text stays generic: provider/session errors can
+				// carry paths or content the paired device must not receive.
+				logger.warn("collab guest prompt failed", { error: err instanceof Error ? err.name : "unknown" });
+				this.#send({ t: "error", message: "The host could not submit this prompt." }, fromPeer);
 			});
 	}
 
@@ -1295,7 +1458,7 @@ export class CollabHost {
 			.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true, detachTools: true })
 			.then(() => {
 				if (!this.#guestTrafficAllowed()) return;
-				this.#ctx.updatePendingMessagesDisplay();
+				this.#ctx.updatePendingMessagesDisplay?.();
 				session.emitNotice("info", `${name} interrupted`, "collab");
 			})
 			.catch(err => logger.warn("collab guest interrupt failed", { error: String(err) }));
@@ -1329,6 +1492,7 @@ export class CollabHost {
 		}
 		this.#updateStatusSegment();
 		this.#scheduleStateBroadcast();
+		this.#notifyGuestChange();
 	}
 
 	/** Identity and UI only: the socket already retired the peer and dropped its backlog. */
@@ -1336,6 +1500,7 @@ export class CollabHost {
 		const name = this.#peers.get(peer)?.name;
 		this.#peers.delete(peer);
 		this.#dropAskRecipient(peer);
+		this.#notifyGuestChange();
 		// Relay controls arrive outside the normal frame handler.
 		if (!this.#guestTrafficAllowed()) return;
 		if (name) this.#ctx.session.emitNotice("info", `${name} left the collab session`, "collab");
@@ -1362,6 +1527,7 @@ export class CollabHost {
 		}
 		this.#updateStatusSegment();
 		this.#scheduleStateBroadcast();
+		this.#notifyGuestChange();
 	}
 
 	/** @returns whether the queue admitted the notice. */

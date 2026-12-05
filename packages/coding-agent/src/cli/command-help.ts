@@ -147,8 +147,7 @@ export const sayHelp = {
 export const searchHelp = { description: "Test web search providers" } satisfies CommandMetadata;
 
 export const sessionHelp = {
-	description:
-		"Hand a session to another machine (pack, unpack, moved) or check which sessions a running omp owns (lease)",
+	description: "Move saved sessions, check ownership leases, or search across projects",
 } satisfies CommandMetadata;
 
 export const shareHelp = {

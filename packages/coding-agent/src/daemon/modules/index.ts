@@ -1,6 +1,7 @@
 /** Every in-daemon module, in `caps` order. `server.ts` registers these at startup. */
 import type { DaemonModule } from "../module";
 import { agentsModule } from "./agents";
+import { automationsModule } from "./automations";
 import { blobModule } from "./blob";
 import { disasmModule } from "./disasm";
 import { inferModule } from "./infer";
@@ -24,4 +25,5 @@ export const DAEMON_MODULES: readonly DaemonModule[] = [
 	providerSlotsModule,
 	mcpModule,
 	transcriptsModule,
+	automationsModule,
 ];

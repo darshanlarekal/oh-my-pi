@@ -1706,7 +1706,10 @@ export class MCPManager implements MCPManagerApi {
 	 * Pass `oauth: false` to skip OAuth credential injection (used by reauth's
 	 * unauthenticated probe, which must observe the server's bare 401).
 	 */
-	async prepareConfig(config: MCPServerConfig, options?: { oauth?: boolean }): Promise<MCPServerConfig> {
+	async prepareConfig(
+		config: MCPServerConfig,
+		options?: { oauth?: boolean; signal?: AbortSignal },
+	): Promise<MCPServerConfig> {
 		return this.#resolveAuthConfig(config, options);
 	}
 

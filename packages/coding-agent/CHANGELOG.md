@@ -5,6 +5,29 @@
 ### Added
 
 - Added `omp desktop` (and `--mode desktop`), a native Rune workspace that runs the same agent session in-process with session resume, model selection, streaming replies, tool results, questions and approvals. Linux x64 only; build it with `bun run build:desktop`
+- Desktop adds an Inbox, saved-chat actions, attachments, project files and Git review, an integrated terminal, transcript search, scheduled prompts, and more Settings pages
+- The desktop chat header now opens a Context inspector with token usage, raw messages, and JSONL export, plus an Extensions menu for MCP servers, plugins, and skills
+- Desktop adds inline comments in Files and Review. Pick a line to include it and your note in the next prompt
+- The desktop composer finds project files with `@` and runs slash commands such as `/advisor`, `/prewalk`, and `/plan` alongside custom commands and skills.
+- The desktop composer switches between Build and Plan, with a plan preview before approving implementation
+- Desktop session search includes archived chats; Ctrl+Shift+S archives or restores the open session
+- Desktop Settings lists the full OMP provider catalog with copyable IDs, API keys, browser sign-in, and saved accounts
+- Desktop Models groups searchable models by provider and lets you choose which ones appear in the composer
+- The desktop model picker shows Favorites, Recent, and Free models. Choose a separate model for session titles in Settings → Models.
+- Desktop opens links in an in-app browser with tabs and recent pages, and pairs the open chat with another device by QR code or one-time link.
+- Desktop Settings manages extensions, project worktrees, and the local OMP server. The session menu copies the session ID, title, or project folder, and Appearance can wrap long code lines.
+- Start a chat directly from a project or worktree group in the desktop sidebar.
+- Desktop chats keep working in the background when you switch projects or tabs. Return to a chat to answer its questions, review approvals, or stop its run.
+- Desktop jumps to earlier prompts, forks the whole chat or through a specific prompt, and opens saved or running sessions from a pasted session ID.
+- In Desktop Preferences, choose Enter or Ctrl+Enter to advance and submit agent questions.
+- Desktop Automations supports repeat intervals, shows the next and last run, and keeps running scheduled prompts after you close the chat or app.
+- Desktop Automations can run prompts from five-field cron schedules or push events from an enabled MCP server, even when the chat is closed.
+- Saved chats keep named terminals and scrollback when you close a tab or the desktop app. Use Ctrl+J to reopen the terminal pane.
+- Desktop searches local and configured SSH sessions together, opens session links, and can keep Settings open in a separate window.
+- Desktop Inbox lists unsent drafts, including those in recently closed tabs. Cycle chats with Ctrl+Tab or reopen one with Ctrl+Shift+T.
+- Desktop Models can show or hide a provider's entire roster in the composer picker at once.
+- Ask `/btw` side questions in Desktop without interrupting the main chat. Follow up in the side panel or return to a saved topic later.
+- Desktop’s command palette searches open and saved chats across local and configured SSH sessions. The session menu can regenerate a chat title.
 - With `task.crossInstance`, typing in a session gives the omp instances it messaged in the last 10 minutes a fresh 20-message budget, so human-in-the-loop exchanges between sessions are no longer refused ([#21241](https://github.com/can1357/oh-my-pi/issues/21241))
 - RPC-mode sessions (`--mode rpc`) now join cross-instance agent messaging like the TUI does, and prompts sent by the RPC client also refresh that budget ([#21241](https://github.com/can1357/oh-my-pi/issues/21241))
 - Transcript blocks for aborted replies now flag the interruption, including an Esc interrupt; a silent abort still ends the reply as done
@@ -78,6 +101,14 @@
 
 ### Fixed
 
+- Desktop shows saved messages while a chat starts and keeps the conversation visible when switching between open tabs.
+- Cancel a saved chat that is opening with Esc, or switch to an open tab without waiting. Open tabs remember the message you were reading and which tool results you expanded.
+- Desktop keeps open chats and drafts under their project or worktree in the sidebar, without moving chats into a separate list.
+- Desktop keeps earlier chat turns visible after context compaction and labels image-only prompts and skill commands in the transcript
+- Desktop Context, Files, and Review no longer miss refreshes while loading; Files shows current contents when you go back
+- Desktop Review shows both paths of a Git rename, and file previews handle filenames with literal backslashes on Linux
+- Desktop preserves the draft when choosing a skill and doesn't attach files from a picker left open in another chat
+- Desktop keeps folder groups in place when you switch worktrees, keeps Settings row actions inside their panels, and makes slash suggestions and keyboard focus easier to read.
 - Directory listings from `read` show the size, socket/FIFO type and age of entries modified in the last second, which previously appeared bare
 - Resuming a session that went on in another file opens that newer copy even when its last turn landed in the same millisecond as the original's
 - Moving the selection in `/extensions` is instant again instead of taking seconds per key with many extensions or a slow `~/.aws` filesystem ([#21289](https://github.com/can1357/oh-my-pi/issues/21289))

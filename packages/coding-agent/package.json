@@ -569,6 +569,7 @@
 		"@opentelemetry/sdk-metrics": "catalog:",
 		"@opentelemetry/sdk-trace": "catalog:",
 		"axe-core": "4.14.1",
+		"croner": "11.0.1",
 		"puppeteer-core": "catalog:",
 		"yaml": "catalog:"
 	},

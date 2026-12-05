@@ -23,7 +23,13 @@ import {
 	normalizeMCPTransportError,
 } from "../errors";
 import { routeProgressNotification, withProgressToken } from "../progress";
-import { MCP_PROTOCOL_VERSION, MCPMeta } from "../protocol";
+import {
+	isMcpEventStreamNotification,
+	MCP_EVENTS_STREAM,
+	MCP_PROTOCOL_VERSION,
+	MCPMeta,
+	subscriptionIdOf,
+} from "../protocol";
 import { RequestIdAllocator } from "../request-id";
 import type { JsonRpcError, JsonRpcMessage, MCPRequestOptions, MCPTransport } from "../types";
 import type { McpRemoteSpec } from "./contract";
@@ -43,6 +49,7 @@ const NAME_PARAM: Record<string, "name" | "uri"> = {
 	"tools/call": "name",
 	"prompts/get": "name",
 	"resources/read": "uri",
+	[MCP_EVENTS_STREAM]: "name",
 };
 
 const BASE64_SENTINEL = /^=\?base64\?.*\?=$/;
@@ -617,6 +624,13 @@ export class HttpUpstream implements MCPTransport {
 			for await (const event of readSseEvents(body, signal)) {
 				for (const message of sseJsonRpcMessages(event.data)) {
 					if (typeof message.method === "string" || message.id !== expectedId) {
+						// HTTP notifications belong to this POST, even when another stream is open.
+						if (
+							typeof message.method === "string" &&
+							isMcpEventStreamNotification(message.method) &&
+							subscriptionIdOf(message.params) !== expectedId
+						)
+							continue;
 						this.#dispatchSSEMessage(message);
 						continue;
 					}

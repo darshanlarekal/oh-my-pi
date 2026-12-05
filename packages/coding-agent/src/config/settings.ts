@@ -350,7 +350,12 @@ export type SettingsMirrorWrite =
 	| { readonly op: "writeValue"; readonly id: string; readonly value: unknown; readonly layer: "global" | "override" }
 	| { readonly op: "unsetGlobalValue"; readonly id: string }
 	| { readonly op: "writeEntry"; readonly id: string; readonly key: string; readonly value: unknown }
-	| { readonly op: "writeMember"; readonly id: string; readonly item: string; readonly member: boolean }
+	| {
+			readonly op: "writeMember";
+			readonly id: string;
+			readonly item: string | readonly string[];
+			readonly member: boolean;
+	  }
 	| { readonly op: "pinDefaultValue"; readonly id: string }
 	| { readonly op: "clearOverrideValue"; readonly id: string }
 	| { readonly op: "setModelRole"; readonly role: string; readonly modelId: string | undefined }
@@ -1373,22 +1378,30 @@ export class Settings {
 	}
 
 	/**
-	 * Registry plumbing behind `Setting.setMember`: adds (`member`) or removes `item` in list `setting`
-	 * of the global layer, seeded from the default when that layer has no list, so the persisted list
-	 * changes by that item only; otherwise like a global {@link writeValue}.
+	 * Registry plumbing behind `Setting.setMember`: updates membership in list `setting` in the
+	 * global layer, seeded from the default when that layer has no list.
 	 *
 	 * @throws Error when `setting` is not a list or the resulting list fails its `items`/`validate` check.
 	 */
-	writeMember(setting: AnySetting, item: string, { member }: { member: boolean }): void {
+	writeMember(setting: AnySetting, item: string | readonly string[], { member }: { member: boolean }): void {
 		if (setting.type !== "array") throw new Error(`Setting ${setting.id} is not a list`);
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "writeMember", id: setting.id, item, member });
 		const list = getByPath(this.#global, setting.segments);
 		const base: readonly unknown[] = Array.isArray(list) ? list : (setting.default as readonly unknown[]);
-		const present = base.includes(item);
-		if (present === member && !this.#softPins.has(setting)) return;
-		let next = [...base];
-		if (present !== member) next = member ? [...base, item] : base.filter(entry => entry !== item);
-		this.writeValue(setting, next, "global");
+		let next: readonly unknown[] = base;
+		if (typeof item === "string") {
+			if (base.includes(item) !== member) next = member ? [...base, item] : base.filter(entry => entry !== item);
+		} else if (member) {
+			const known = new Set(base);
+			const before = known.size;
+			for (const value of item) known.add(value);
+			if (known.size !== before) next = [...known];
+		} else {
+			const removed = new Set<unknown>(item);
+			const kept = base.filter(entry => !removed.has(entry));
+			if (kept.length !== base.length) next = kept;
+		}
+		if (next !== base || this.#softPins.has(setting)) this.writeValue(setting, next, "global");
 	}
 
 	/**

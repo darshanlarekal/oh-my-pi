@@ -35,6 +35,7 @@ export interface DialogRequest {
 	/** Return an error message to keep the dialog open with the user's values. */
 	validate?: (answers: Record<string, string>) => string | undefined;
 	timeout?: number;
+	signal?: AbortSignal;
 	/** Outcome when the deadline elapses, from the last edited values. */
 	timeoutOutcome?: (answers: Record<string, string>) => DialogOutcome;
 	onEdit?: (answers: Record<string, string>) => void;
@@ -46,24 +47,42 @@ interface Entry {
 	settle: (outcome: DialogOutcome) => void;
 	latest: Record<string, string>;
 	id: string;
+	removeAbort?: () => void;
 	timer?: ReturnType<typeof setTimeout>;
 }
 
 let counter = 0;
 
-/** FIFO presentation over the one visible native dialog. */
+/** FIFO requests for one chat, regardless of which chat is visible. */
 export class DesktopDialogQueue {
-	#binding: DesktopBinding;
+	#binding: Pick<DesktopBinding, "setDialog">;
 	#pending: Entry[] = [];
 	#active: Entry | undefined;
 
-	constructor(binding: DesktopBinding) {
+	constructor(binding: Pick<DesktopBinding, "setDialog">) {
 		this.#binding = binding;
 	}
 
 	present(request: DialogRequest): Promise<DialogOutcome> {
+		const signal = request.signal;
+		if (signal?.aborted) return Promise.resolve({ kind: "cancel" });
 		const deferred = Promise.withResolvers<DialogOutcome>();
-		this.#pending.push({ request, settle: deferred.resolve, latest: {}, id: "" });
+		const entry: Entry = { request, settle: deferred.resolve, latest: {}, id: "" };
+		if (signal) {
+			const abort = () => {
+				if (this.#active === entry) {
+					this.#finish(entry, { kind: "cancel" });
+				} else {
+					const index = this.#pending.indexOf(entry);
+					if (index < 0) return;
+					this.#pending.splice(index, 1);
+					deferred.resolve({ kind: "cancel" });
+				}
+			};
+			signal.addEventListener("abort", abort, { once: true });
+			entry.removeAbort = () => signal.removeEventListener("abort", abort);
+		}
+		this.#pending.push(entry);
 		this.#showNext();
 		return deferred.promise;
 	}
@@ -101,6 +120,7 @@ export class DesktopDialogQueue {
 		this.#pending.length = 0;
 		for (const entry of entries) {
 			this.#clearTimer(entry);
+			entry.removeAbort?.();
 			entry.settle({ kind: "cancel" });
 		}
 		this.#binding.setDialog(null);
@@ -119,6 +139,7 @@ export class DesktopDialogQueue {
 
 	#finish(entry: Entry, outcome: DialogOutcome): void {
 		this.#clearTimer(entry);
+		entry.removeAbort?.();
 		this.#active = undefined;
 		this.#binding.setDialog(null);
 		entry.settle(outcome);
@@ -148,7 +169,10 @@ function dialogOptionsTimeout(options: ExtensionUIDialogOptions | undefined): nu
 	return options?.timeout;
 }
 
-export function createDesktopUIContext(binding: DesktopBinding, dialogs: DesktopDialogQueue): ExtensionUIContext {
+export function createDesktopUIContext(
+	binding: Pick<DesktopBinding, "setStatus">,
+	dialogs: DesktopDialogQueue,
+): ExtensionUIContext {
 	const base = createNoOpUIContext(() => false);
 	const status = (message: string): void => {
 		binding.setStatus(message);
@@ -176,6 +200,7 @@ export function createDesktopUIContext(binding: DesktopBinding, dialogs: Desktop
 				title,
 				fields,
 				timeout: dialogOptionsTimeout(dialogOptions),
+				signal: dialogOptions?.signal,
 				timeoutOutcome: () => {
 					dialogOptions?.onTimeout?.();
 					return { kind: "cancel" };
@@ -203,6 +228,7 @@ export function createDesktopUIContext(binding: DesktopBinding, dialogs: Desktop
 					},
 				],
 				timeout: dialogOptionsTimeout(dialogOptions),
+				signal: dialogOptions?.signal,
 				timeoutOutcome: () => {
 					dialogOptions?.onTimeout?.();
 					return { kind: "submit", answers: { confirmed: "false" } };
@@ -226,6 +252,7 @@ export function createDesktopUIContext(binding: DesktopBinding, dialogs: Desktop
 					},
 				],
 				timeout: dialogOptionsTimeout(dialogOptions),
+				signal: dialogOptions?.signal,
 				timeoutOutcome: () => {
 					dialogOptions?.onTimeout?.();
 					return { kind: "cancel" };
@@ -241,6 +268,7 @@ export function createDesktopUIContext(binding: DesktopBinding, dialogs: Desktop
 				title,
 				fields: [{ id: "value", label: title, kind: "text", options: [], value: prefill ?? "", required: false }],
 				timeout: dialogOptionsTimeout(dialogOptions),
+				signal: dialogOptions?.signal,
 				timeoutOutcome: () => {
 					dialogOptions?.onTimeout?.();
 					return { kind: "cancel" };
@@ -275,6 +303,7 @@ export function createDesktopUIContext(binding: DesktopBinding, dialogs: Desktop
 					},
 				],
 				timeout: dialogOptionsTimeout(dialogOptions),
+				signal: dialogOptions?.signal,
 				timeoutOutcome: () => {
 					dialogOptions?.onTimeout?.();
 					return { kind: "submit", answers: { decision: "deny" } };
@@ -301,6 +330,7 @@ export function createDesktopUIContext(binding: DesktopBinding, dialogs: Desktop
 				fields: mapping.fields,
 				validate: answers => mapping.validate(answers),
 				timeout: dialogOptionsTimeout(dialogOptions),
+				signal: dialogOptions?.signal,
 				timeoutOutcome: answers => {
 					timedOut = true;
 					dialogOptions?.onTimeout?.();
@@ -375,7 +405,9 @@ function mapForm(form: HtmlForm): FormMapping {
 						? "password"
 						: field.type === "number" || field.type === "range"
 							? "number"
-							: "text",
+							: field.type === "textarea"
+								? "textarea"
+								: "text",
 				options: [],
 				value: defaultText(defaults[field.name], field.value),
 				required: field.required,

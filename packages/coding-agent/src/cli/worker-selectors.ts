@@ -7,6 +7,8 @@
  */
 /** Background self-update selector shared by the CLI dispatcher and `cli/auto-update.ts`. */
 export const AUTO_UPDATE_WORKER_ARG = "__omp_worker_auto_update";
+/** Persistent desktop scheduler and closed-chat run subprocess selector. */
+export const AUTOMATIONS_WORKER_ARG = "__omp_worker_automations";
 /** Agent worker selector for the in-process native desktop window. */
 export const DESKTOP_WORKER_ARG = "__omp_worker_desktop";
 /** Computer-worker selector shared by the CLI dispatcher and worker launcher. */

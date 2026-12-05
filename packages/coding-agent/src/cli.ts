@@ -42,6 +42,7 @@ import { extractProfileFlags } from "./cli/profile-bootstrap";
 import { scanPrepaintArgv } from "./cli/prepaint";
 import {
 	AUTO_UPDATE_WORKER_ARG,
+	AUTOMATIONS_WORKER_ARG,
 	COMPUTER_WORKER_ARG,
 	DESKTOP_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
@@ -54,6 +55,9 @@ import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
 import { stopPendingStartupComposer } from "./modes/startup-frame";
 import type * as JsProcessEntry from "./eval/js/process-entry";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
+import type * as AutomationRun from "./session/automation-run";
+import type * as AutomationService from "./session/automation-service";
+import type * as AutomationScheduler from "./session/automation-scheduler";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
 import { captureProgramResumeToken } from "./utils/program-resume-token";
 
@@ -194,6 +198,10 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestTtsWorker();
 		await smokeTestMnemopiEmbedWorker();
 		await smokeTestDaemon();
+		if (process.platform === "linux" && process.arch === "x64") {
+			const { smokeTestAutomationService }: typeof AutomationService = require("./session/automation-service");
+			await smokeTestAutomationService();
+		}
 		await smokeTestSubagentWorker();
 	} finally {
 		await cleanupDaemon();
@@ -210,7 +218,7 @@ const JS_EVAL_PROCESS_ARG = "__omp_worker_js_eval_process";
 const STT_WORKER_ARG = "__omp_worker_stt";
 const TTS_WORKER_ARG = "__omp_worker_tts";
 
-async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
+async function runWorkerEntrypoint(arg: string | undefined, args: string[]): Promise<boolean> {
 	if (arg === TINY_WORKER_ARG) {
 		await runTinyWorker();
 		return true;
@@ -329,6 +337,18 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		// Worker selectors must dispatch before the normal command graph loads.
 		const { startDaemonFromEnvironment } = await import("./daemon/server");
 		await startDaemonFromEnvironment();
+		return true;
+	}
+	if (arg === AUTOMATIONS_WORKER_ARG) {
+		// Keep session construction out of both normal startup and the scheduler process.
+		if (args[0]) {
+			await installNetworkBootstrap();
+			const { runClosedChatAutomation }: typeof AutomationRun = require("./session/automation-run");
+			await runClosedChatAutomation(args[0]);
+		} else {
+			const { runAutomationService }: typeof AutomationScheduler = require("./session/automation-scheduler");
+			await runAutomationService();
+		}
 		return true;
 	}
 	if (arg === AUTO_UPDATE_WORKER_ARG) {
@@ -529,7 +549,10 @@ export async function runCli(argv: string[]): Promise<void> {
 	if (isWorker) {
 		// Invoke dispatch first so its inbox is installed before asynchronous
 		// process-name setup yields; neither dependency belongs in prepaint.
-		const [dispatched] = await Promise.all([runWorkerEntrypoint(workerSelector), setFullProcessName()]);
+		const [dispatched] = await Promise.all([
+			runWorkerEntrypoint(workerSelector, resolvedArgv.slice(1)),
+			setFullProcessName(),
+		]);
 		if (!dispatched) {
 			process.stderr.write(`Error: unknown worker selector: ${workerSelector}\n`);
 			process.exitCode = 1;

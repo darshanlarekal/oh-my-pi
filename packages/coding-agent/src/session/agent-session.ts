@@ -650,6 +650,7 @@ import {
 import {
 	cfgTitleGenerator,
 	cfgTitleIcons,
+	cfgTitleModel,
 	cfgTitleRefreshAfterPrompts,
 	cfgTitleRefreshOnReplan,
 	type TitleIcons,
@@ -2437,16 +2438,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				isHiddenUserCompanion(previous) && (isHiddenUserCompanion(next) || isUserQueuedMessage(next)),
 		);
 		this.sessionManager = config.sessionManager;
-		// Only a recorded approval may turn a draft file into an execution reference.
-		for (const entry of this.sessionManager.getBranch().reverse()) {
-			if (entry.type !== "mode_change") continue;
-			if (entry.mode === "plan" || entry.mode === "plan_paused") break;
-			if (typeof entry.data?.approvedPlanFilePath === "string") {
-				this.#planReferencePath = entry.data.approvedPlanFilePath;
-				this.#planReferenceApproved = true;
-				break;
-			}
-		}
+		this.restorePlanReferenceFromHistory();
 		this.settings = config.settings;
 		this.#ownsCostGate = config.costGate === undefined;
 		this.#costGate = config.costGate ?? this.#createCostGate();
@@ -9121,6 +9113,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#planReferenceApproved = true;
 	}
 
+	/** Restore only the current branch's approved execution reference after a session switch. */
+	restorePlanReferenceFromHistory(): void {
+		this.#planReferencePath = "local://PLAN.md";
+		this.#planReferenceApproved = false;
+		this.#planReferenceSent = false;
+		const branch = this.sessionManager.getBranchView();
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index];
+			if (entry.type !== "mode_change") continue;
+			if (entry.mode === "plan" || entry.mode === "plan_paused") break;
+			if (typeof entry.data?.approvedPlanFilePath === "string") {
+				this.setPlanReferencePath(entry.data.approvedPlanFilePath);
+				break;
+			}
+		}
+	}
+
 	getPlanReferencePath(): string {
 		return this.#planReferencePath;
 	}
@@ -12797,7 +12806,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * own reading of the task, and asks for a card (icon and code, unless
 	 * `title.icons` is `boring`) to head the title. The title model
 	 * ({@link generateTitle}) takes over when the fork fails, times out or
-	 * declines, and is the only path under `tiny` or a TITLE_SYSTEM.md override.
+	 * declines, and is the only path with `title.model`, `tiny`, or a TITLE_SYSTEM.md override.
 	 * Under `fork`, a title that comes back without a card gets one from a card
 	 * request ({@link #cardTitle}).
 	 *
@@ -12810,8 +12819,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#titleGenerationInFlightFor === sessionId) return false;
 		input.tried = true;
 		this.#deferredTitle = { sessionId, declined: false, replied: false, words: 0 };
-		if (this.#cardsAutoTitles() && this.model !== undefined) this.#forkTitle(input);
-		else this.#titleWithTitleModel(input);
+		if (this.#cardsAutoTitles() && this.model !== undefined && !cfgTitleModel.get(this.settings.grantAuthority())) {
+			this.#forkTitle(input);
+		} else {
+			this.#titleWithTitleModel(input);
+		}
 		return true;
 	}
 
@@ -12920,7 +12932,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#startAutoTitle(text: string, sessionId: string): void {
 		this.#titleGenerationInFlightFor = sessionId;
 		const signal = this.#titleGenerationAbortController.signal;
-		this.generateTitle(text)
+		this.generateTitle(text, undefined, signal, cfgTitleModel.get(this.settings.grantAuthority()))
 			.then(async title => {
 				// Re-check after generation so a later completion cannot replace
 				// the first title, and a request from a replaced session cannot
@@ -13015,11 +13027,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * foreground provider session while its request is waiting.
 	 * `customSystemPrompt` swaps the title prompt for special-purpose titling
 	 * (e.g. plan-save filename topics) without touching the session override.
+	 * `configuredModel` is passed only by session naming, not by callers making other labels.
 	 */
 	async generateTitle(
 		firstMessage: string,
 		customSystemPrompt?: string,
 		signal?: AbortSignal,
+		configuredModel?: string,
 	): Promise<string | null> {
 		const parentSessionId = this.sessionId;
 		const sessionGeneration = this.#sessionGeneration;
@@ -13052,6 +13066,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					costGate.record(message.usage.cost.total);
 					this.#reportTitleUsage(usageOwner, "title", message, prompt);
 				},
+				configuredModel,
 			),
 		);
 		if (await this.#sessionGenerationChanged(sessionGeneration)) return null;
@@ -13145,14 +13160,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const icons = this.#cardIcons();
 		if (icons === "boring" || splitCardTitle(title)) return title;
 		const cardPrompt = prompt.render(titleCardPrompt, { nerdFonts: icons === "nf+emoji" });
-		const reply = await this.generateTitle(title, cardPrompt, signal);
+		const reply = await this.generateTitle(
+			title,
+			cardPrompt,
+			signal,
+			cfgTitleModel.get(this.settings.grantAuthority()),
+		);
 		const card = reply ? parseCardReply(reply, icons) : undefined;
 		return card ? formatCardTitle(card, title) : title;
 	}
 
 	/** A fresh title-model title for `context` that keeps the current title's card; null when generation fails. */
 	async #retitle(context: string, signal?: AbortSignal): Promise<string | null> {
-		const title = await this.generateTitle(context, undefined, signal);
+		const title = await this.generateTitle(
+			context,
+			undefined,
+			signal,
+			cfgTitleModel.get(this.settings.grantAuthority()),
+		);
 		return title && keepTitleCard(this.sessionName, title);
 	}
 

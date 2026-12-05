@@ -48,6 +48,8 @@ export interface ProcSpec {
 	env: Record<string, string>;
 	cwd: string;
 	pty: boolean;
+	/** User-owned interactive terminal. Its launch environment is never saved or returned. */
+	terminal?: { cols: number; rows: number };
 	ready?: DaemonReadySpec;
 	/** Regex; the daemon reports each matching output line to the owner while the unit runs. */
 	notify?: string;

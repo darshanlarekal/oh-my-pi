@@ -89,7 +89,8 @@ import { isRpcHostUriResult, RpcHostUriBridge } from "./host-uris";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from "./rpc-frame";
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
 import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
-import { RpcBtwController } from "./rpc-btw";
+import { BtwSession } from "../../session/btw-session";
+import type { BtwHistoryRecord } from "../../session/btw-history";
 import { RpcGoalController } from "./rpc-goal";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
@@ -1654,7 +1655,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	const extensionUserMessageTracker = new RpcExtensionUserMessageTracker();
 	const wordPredictor = new RpcWordPredictor();
-	const btw = new RpcBtwController(session, output);
+	const toRpcBtwRecord = ({ title: _title, ...record }: BtwHistoryRecord) => record;
+	const btw = new BtwSession(session, event =>
+		output(event.type === "btw_record" ? { ...event, record: toRpcBtwRecord(event.record) } : event),
+	);
 	// A continuation abandoned while waiting leaves nothing to end the activity stretch: re-check settlement.
 	const goalController = new RpcGoalController(session, () => void settleWatcher.check());
 	// A scheduled or held goal turn will start a turn: every settle report treats it as busy,
@@ -3116,14 +3120,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "btw": {
 				const record = await btw.ask(command.question, command.recordId);
-				return success(id, "btw", { record });
+				return success(id, "btw", { record: toRpcBtwRecord(record) });
 			}
 
 			case "btw_cancel":
 				return success(id, "btw_cancel", { cancelled: btw.cancel(command.recordId) });
 
 			case "get_btw_history":
-				return success(id, "get_btw_history", { records: await btw.history() });
+				return success(id, "get_btw_history", { records: (await btw.history()).map(toRpcBtwRecord) });
 
 			// =================================================================
 			// Word prediction

@@ -19,7 +19,7 @@ import { $env, isTerminalHeadless, isWsl, logger, prompt } from "@oh-my-pi/pi-ut
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { roleCandidatePool } from "../config/model-roles";
-import { formatModelStringWithRouting } from "../config/model-resolver";
+import { formatModelStringWithRouting, resolveExactModelIdentity } from "../config/model-resolver";
 import { collectOnlineTinyCandidates, expandOnlineTinyModelFallbacks } from "../tiny/online-candidates";
 import type { Settings } from "../config/settings";
 import titleMarkerInstruction from "../prompts/system/title-marker-instruction.md" with { type: "text" };
@@ -153,9 +153,18 @@ const LEADING_THINKING_FENCE_RE = /^\s*```(?:thinking|reasoning)\b[\s\S]*?```\s*
 const LEADING_PROSE_THINKING_PREAMBLE_RE =
 	/^[ \t]*(?:(?:here(?:['’]s| is)[ \t]+(?:a|the|my)[ \t]+)|my[ \t]+)?(?:thinking|thought|reasoning)[ \t]+process[ \t]*:?[ \t]*(?:\r?\n|$)/i;
 
-function getTitleModels(registry: ModelRegistry, settings: Settings, currentModel?: Model<Api>): Model<Api>[] {
+function getTitleModels(
+	registry: ModelRegistry,
+	settings: Settings,
+	currentModel?: Model<Api>,
+	configuredModel?: string,
+): Model<Api>[] {
 	const offline = cfgOffline.get(settings);
 	if (offline && !currentModel?.provider) return [];
+	if (configuredModel) {
+		const chosen = resolveExactModelIdentity(configuredModel, registry);
+		return chosen && (!offline || chosen.provider === currentModel?.provider) ? [chosen] : [];
+	}
 	const availableModels = roleCandidatePool("tiny", settings, registry);
 	if (availableModels.length === 0) return [];
 
@@ -256,6 +265,7 @@ export function unmeteredMessage(model: Model<Api>, text: string): AssistantMess
  * @param onUsage Optional reporter for every title attempt the provider billed
  *   and for a local model's title, so the caller can journal the request on
  *   the session's cost ledger.
+ * @param configuredModel Optional exact session title model; never falls back to another model.
  */
 export async function generateSessionTitle(
 	firstMessage: string,
@@ -268,6 +278,7 @@ export async function generateSessionTitle(
 	signal?: AbortSignal,
 	credentialSourceSessionId?: string,
 	onUsage?: TitleUsageReporter,
+	configuredModel?: string,
 ): Promise<string | null> {
 	// Defer titling for greetings / acknowledgements / empty input. The default
 	// tiny title model can't reliably decline trivial input, so this happens
@@ -278,10 +289,14 @@ export async function generateSessionTitle(
 		return null;
 	}
 
-	const models = getTitleModels(registry, settings, currentModel);
+	const models = getTitleModels(registry, settings, currentModel, configuredModel);
 	const firstModel = models[0];
 	if (!firstModel) {
-		logger.warn("title-generator: no title model found", { titleSessionId: sessionId, reason: "no-title-model" });
+		logger.warn("title-generator: no title model found", {
+			titleSessionId: sessionId,
+			reason: "no-title-model",
+			configuredModel,
+		});
 		return null;
 	}
 

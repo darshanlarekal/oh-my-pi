@@ -77,6 +77,30 @@ describe("title generator", () => {
 		expect(request.messages.map(message => message.role)).toEqual(["user"]);
 	});
 
+	it("does not fall back when a configured title model is missing or blocked by offline mode", async () => {
+		const current = sonnet();
+		const other = bundled("openai", "gpt-5");
+		const complete = mockComplete("<title>Unexpected provider call</title>");
+		const settings = Settings.isolated({ modelRoles: { tiny: ref(current) }, "models.offline": true });
+		for (const configured of ["missing/model", ref(other)]) {
+			const title = await generateSessionTitle(
+				"Investigate the resolver",
+				registry([current, other]),
+				settings,
+				undefined,
+				current,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				configured,
+			);
+			expect(title).toBeNull();
+		}
+		expect(complete).not.toHaveBeenCalled();
+	});
+
 	it.each([
 		["uses", "Local Title"],
 		["never falls back to a paid model when it fails,", null],

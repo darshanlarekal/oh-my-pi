@@ -1,5 +1,7 @@
-use rune::{El, InputMode, ScrollSpec, TextEdit, col, el, icon, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Kit, TextInput};
+use rune::{
+	El, InputMode, Key, KeyEvent, Mods, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text,
+};
+use rune_kit::{Button, ButtonVariant, Kit, Markdown, MarkdownStyle, TextArea, TextInput};
 use rune_theme_opencode::icons;
 
 use super::{
@@ -11,19 +13,18 @@ use crate::{DesktopChoice, DesktopDialog, DesktopField};
 
 pub(super) fn dock(s: &State, kit: &Kit) -> Option<El> {
 	let dialog = s.dialog.as_ref()?;
-	let permission = match dialog.fields.as_slice() {
-		[field]
-			if dialog.title == "Approve tool call"
-				&& field.id == "decision"
-				&& field.kind == "select" =>
-		{
-			Some(field)
+	let panel = match dialog.fields.as_slice() {
+		[preview, decision] if preview.kind == "markdown" && decision.id == "decision" => {
+			plan_panel(s, kit, dialog, preview, decision)
 		},
-		_ => None,
-	};
-	let panel = match permission {
-		Some(decision) => permission_panel(s, kit, dialog, decision),
-		None => question_panel(s, kit, dialog),
+		[decision]
+			if dialog.title == "Approve tool call"
+				&& decision.id == "decision"
+				&& decision.kind == "select" =>
+		{
+			permission_panel(s, kit, dialog, decision)
+		},
+		_ => question_panel(s, kit, dialog),
 	};
 	Some(
 		row()
@@ -97,12 +98,156 @@ fn title(value: &str, kit: &Kit) -> El {
 		.wrap_anywhere()
 }
 
-fn question_panel(s: &State, kit: &Kit, dialog: &DesktopDialog) -> El {
-	let mut content = col().w_full().gap(12.0).padding(12.0);
-	let initial = dialog
+/// A field the question dock can focus and take Enter on.
+fn focusable_field(field: &DesktopField) -> bool {
+	field.kind != "markdown"
+		&& (!matches!(field.kind.as_str(), "select" | "multi") || !field.options.is_empty())
+}
+
+/// Fields that can take keyboard focus, in display order.
+fn focusable_field_indexes(dialog: &DesktopDialog) -> Vec<usize> {
+	dialog
 		.fields
 		.iter()
-		.position(|f| !matches!(f.kind.as_str(), "select" | "multi") || !f.options.is_empty());
+		.enumerate()
+		.filter(|(_, field)| focusable_field(field))
+		.map(|(index, _)| index)
+		.collect()
+}
+
+fn submits_on_enter(s: &State) -> bool {
+	s.workspace.preferences.question_submit != "mod-enter"
+}
+
+#[derive(Clone, Copy)]
+enum QuestionEnter {
+	Advance,
+	Submit,
+}
+
+/// The desktop convention: Enter advances; the primary shortcut submits.
+/// Shift+Enter stays with the field for a line break.
+fn question_enter_action(event: &KeyEvent) -> Option<QuestionEnter> {
+	if event.key != Key::Enter {
+		return None;
+	}
+	let mods = event.mods;
+	if mods == Mods::default() {
+		Some(QuestionEnter::Advance)
+	} else if (mods.cmd || mods.ctrl) && !mods.shift && !mods.alt {
+		Some(QuestionEnter::Submit)
+	} else {
+		None
+	}
+}
+
+/// The control key the next Enter should focus for a field.
+fn field_control_key(
+	s: &State,
+	dialog: &DesktopDialog,
+	field_index: usize,
+	initial: Option<usize>,
+) -> String {
+	let Some(field) = dialog.fields.get(field_index) else {
+		return "dialog-initial".to_owned();
+	};
+	if initial == Some(field_index) {
+		return "dialog-initial".to_owned();
+	}
+	match field.kind.as_str() {
+		"select" | "multi" => {
+			let option = field
+				.options
+				.iter()
+				.find(|option| s.chosen(&field.id, &option.id))
+				.or_else(|| field.options.first());
+			option.map_or_else(
+				|| format!("field-{}", field.id),
+				|option| format!("option-{}-{}", field.id, option.id),
+			)
+		},
+		"checkbox" => format!("checkbox-{}", field.id),
+		_ => format!("input-{}", field.id),
+	}
+}
+
+/// Plain Enter selects the focused radio or multi option so the last field
+/// submits its displayed value. A standalone checkbox only changes through
+/// Space or a click; the primary shortcut submits current values without
+/// activating anything.
+fn question_activate(s: &mut State, field_index: usize, focused: Option<&str>) {
+	let action = {
+		let Some(dialog) = s.dialog.as_ref() else {
+			return;
+		};
+		let Some(field) = dialog.fields.get(field_index) else {
+			return;
+		};
+		match field.kind.as_str() {
+			"select" | "multi" => {
+				let prefix = format!("option-{}-", field.id);
+				focused
+					.and_then(|key| {
+						if key == "dialog-initial" {
+							field.options.first().map(|option| option.id.clone())
+						} else {
+							key.strip_prefix(&prefix).map(str::to_owned)
+						}
+					})
+					.filter(|option| field.options.iter().any(|choice| choice.id == *option))
+					.map(|option| (field.id.clone(), option))
+			},
+			_ => None,
+		}
+	};
+	if let Some((field, option)) = action
+		&& !s.chosen(&field, &option)
+	{
+		s.toggle_option(&field, &option);
+	}
+}
+
+fn question_advance(s: &mut State, tx: &mut Tx, field_index: usize) {
+	let (next, submit) = {
+		let Some(dialog) = s.dialog.as_ref() else {
+			return;
+		};
+		let focusable = focusable_field_indexes(dialog);
+		let Some(position) = focusable.iter().position(|index| *index == field_index) else {
+			return;
+		};
+		let next = focusable.get(position + 1).copied();
+		let submit = next.is_none() && submits_on_enter(s);
+		let key = next.map(|index| field_control_key(s, dialog, index, focusable.first().copied()));
+		(key, submit)
+	};
+	if submit {
+		s.submit_dialog();
+	} else if let Some(key) = next {
+		tx.focus(key, true);
+	}
+}
+
+fn question_key(s: &mut State, event: &KeyEvent, tx: &mut Tx, field_index: usize) -> bool {
+	let Some(action) = question_enter_action(event) else {
+		return false;
+	};
+	if !tx.key_repeat() {
+		match action {
+			QuestionEnter::Submit => s.submit_dialog(),
+			QuestionEnter::Advance => {
+				let focused = tx.focused().map(str::to_owned);
+				question_activate(s, field_index, focused.as_deref());
+				question_advance(s, tx, field_index);
+			},
+		}
+	}
+	true
+}
+
+fn question_panel(s: &State, kit: &Kit, dialog: &DesktopDialog) -> El {
+	let mut content = col().w_full().gap(12.0).padding(12.0);
+	let initial = dialog.fields.iter().position(focusable_field);
 	let heading = title(
 		if dialog.title.is_empty() {
 			"Question"
@@ -124,22 +269,28 @@ fn question_panel(s: &State, kit: &Kit, dialog: &DesktopDialog) -> El {
 		heading
 	});
 	for (index, field) in dialog.fields.iter().enumerate() {
-		content = content.child(field_view(
-			s,
-			kit,
-			field,
-			initial == Some(index),
-			field.label != dialog.title,
-		));
+		content =
+			content.child(field_view(s, kit, field, index, initial, field.label != dialog.title));
 	}
-	let cancel = button(kit, "dialog-cancel", "Dismiss", ButtonVariant::Ghost, State::cancel_dialog);
-	let actions = footer(kit).child(cancel).child(spacer()).child(button(
-		kit,
-		"dialog-submit",
-		"Submit",
-		ButtonVariant::Submit,
-		State::submit_dialog,
-	));
+	let actions = if dialog.fields.iter().all(|field| field.kind == "markdown") {
+		footer(kit).justify_end().child(button(
+			kit,
+			"dialog-cancel",
+			"Close",
+			ButtonVariant::Neutral,
+			State::cancel_dialog,
+		))
+	} else {
+		let cancel =
+			button(kit, "dialog-cancel", "Dismiss", ButtonVariant::Ghost, State::cancel_dialog);
+		footer(kit).child(cancel).child(spacer()).child(button(
+			kit,
+			"dialog-submit",
+			"Submit",
+			ButtonVariant::Submit,
+			State::submit_dialog,
+		))
+	};
 	panel(
 		kit,
 		col()
@@ -148,6 +299,76 @@ fn question_panel(s: &State, kit: &Kit, dialog: &DesktopDialog) -> El {
 			.children(error(s, kit)),
 		actions,
 	)
+}
+
+fn plan_panel(
+	s: &State,
+	kit: &Kit,
+	dialog: &DesktopDialog,
+	preview: &DesktopField,
+	decision: &DesktopField,
+) -> El {
+	let heading = col()
+		.key("dialog-initial")
+		.focusable(true)
+		.tab_index(-1)
+		.focus_ring(2.0, 1.0, kit.c.border_focus)
+		.labelled_by("dialog-title")
+		.w_full()
+		.padding(12.0)
+		.gap(4.0)
+		.child(title(&dialog.title, kit))
+		.child(
+			text(preview.label.as_str())
+				.font(CODE)
+				.color(kit.c.text_muted)
+				.w_full()
+				.wrap_anywhere(),
+		);
+	let markdown = Markdown::new(preview.value.as_str())
+		.style(
+			MarkdownStyle::from_kit(kit)
+				.body_font(UI)
+				.code_block_font(CODE),
+		)
+		.wrap_anywhere(true)
+		.wrap_code(true)
+		.scroll_wide(true)
+		.selectable(true)
+		.build(kit)
+		.w_full()
+		.min_w(0.0);
+	let body = col()
+		.w_full()
+		.child(heading)
+		.child(
+			scrolling_body(dialog, col().w_full().px(12.0).pb(12.0).child(markdown))
+				.focusable(true)
+				.label_static("Plan preview")
+				.focus_ring(2.0, 1.0, kit.c.border_focus),
+		)
+		.children(error(s, kit));
+	let actions = footer(kit)
+		.child(spacer())
+		.children(decision.options.iter().map(|option| {
+			let approve = option.id == "approve";
+			button(
+				kit,
+				if approve {
+					"dialog-submit"
+				} else {
+					"dialog-cancel"
+				},
+				&option.label,
+				if approve {
+					ButtonVariant::Submit
+				} else {
+					ButtonVariant::Ghost
+				},
+				decide(dialog, option),
+			)
+		}));
+	panel(kit, body, actions)
 }
 
 fn permission_panel(s: &State, kit: &Kit, dialog: &DesktopDialog, decision: &DesktopField) -> El {
@@ -332,6 +553,7 @@ fn choice_row(
 			.role(if multi { "checkbox" } else { "radio" })
 			.label(label)
 			.checked(checked)
+			.focus_selected(checked)
 			.w_full()
 			.min_h(34.0)
 			.px(8.0)
@@ -367,14 +589,22 @@ fn choice_row(
 	)
 }
 
-fn field_view(s: &State, kit: &Kit, field: &DesktopField, initial: bool, show_label: bool) -> El {
+fn field_view(
+	s: &State,
+	kit: &Kit,
+	field: &DesktopField,
+	field_index: usize,
+	initial: Option<usize>,
+	show_label: bool,
+) -> El {
 	let id = &field.id;
+	let first_control = initial == Some(field_index);
 	let mut view = col()
 		.key(format!("field-{id}"))
 		.w_full()
 		.min_w(0.0)
 		.gap(6.0);
-	if show_label && field.kind != "checkbox" {
+	if show_label && !field.label.is_empty() && field.kind != "checkbox" {
 		view = view.child(
 			text(field.label.as_str())
 				.font(UI_MED)
@@ -384,13 +614,26 @@ fn field_view(s: &State, kit: &Kit, field: &DesktopField, initial: bool, show_la
 		);
 	}
 	let key = |prefix: &str| {
-		if initial {
+		if first_control {
 			"dialog-initial".to_owned()
 		} else {
 			format!("{prefix}-{id}")
 		}
 	};
+	let interactive = focusable_field(field);
 	let control = match field.kind.as_str() {
+		"markdown" => Markdown::new(field.value.as_str())
+			.style(
+				MarkdownStyle::from_kit(kit)
+					.body_font(UI)
+					.code_block_font(CODE),
+			)
+			.wrap_anywhere(true)
+			.wrap_code(true)
+			.selectable(true)
+			.build(kit)
+			.w_full()
+			.min_w(0.0),
 		"select" | "multi" => {
 			let multi = field.kind == "multi";
 			let mut options = col()
@@ -399,6 +642,7 @@ fn field_view(s: &State, kit: &Kit, field: &DesktopField, initial: bool, show_la
 				.label(field.label.clone())
 				.w_full()
 				.gap(6.0)
+				.focus_group()
 				.child(
 					text(if multi {
 						"Select all that apply"
@@ -408,8 +652,8 @@ fn field_view(s: &State, kit: &Kit, field: &DesktopField, initial: bool, show_la
 					.font(UI)
 					.color(kit.c.text_muted),
 				);
-			for (index, option) in field.options.iter().enumerate() {
-				let option_key = if initial && index == 0 {
+			for (option_index, option) in field.options.iter().enumerate() {
+				let option_key = if first_control && option_index == 0 {
 					"dialog-initial".to_owned()
 				} else {
 					format!("option-{id}-{}", option.id)
@@ -434,6 +678,19 @@ fn field_view(s: &State, kit: &Kit, field: &DesktopField, initial: bool, show_la
 				s.toggle_checkbox(&field_id)
 			})
 		},
+		"textarea" => {
+			let empty = TextEdit::new("");
+			let field_id = id.clone();
+			TextArea::new(s.editor(id).unwrap_or(&empty))
+				.width(None)
+				.auto_grow(2, 6)
+				.label(field.label.clone())
+				.on_edit(move |s: &mut State| s.editor_mut(&field_id))
+				.on_change(|s: &mut State, _| s.emit_edit())
+				.on_submit(|s: &mut State, _| s.submit_dialog())
+				.build(kit)
+				.key(key("input"))
+		},
 		_ => {
 			let empty = TextEdit::new("");
 			let field_id = id.clone();
@@ -451,5 +708,176 @@ fn field_view(s: &State, kit: &Kit, field: &DesktopField, initial: bool, show_la
 			input.build(kit).key(key("input"))
 		},
 	};
+	let view = if interactive {
+		view.on_key_preview(move |s: &mut State, event, tx| question_key(s, event, tx, field_index))
+	} else {
+		view
+	};
 	view.child(control)
+}
+
+#[cfg(test)]
+mod tests {
+	use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+	use super::*;
+
+	fn field(id: &str, label: &str, kind: &str) -> DesktopField {
+		DesktopField {
+			id: id.into(),
+			label: label.into(),
+			kind: kind.into(),
+			..DesktopField::default()
+		}
+	}
+
+	fn question(fields: Vec<DesktopField>) -> DesktopDialog {
+		DesktopDialog { id: "question".into(), title: "Deploy".into(), fields }
+	}
+
+	fn runtime(state: State) -> Runtime<State> {
+		let mut rt = Runtime::new(state, super::super::view, (720.0, 640.0), Env::new(true, 1.0));
+		rt.poll = Some(super::super::apply_window_requests);
+		rt.frame(0.0);
+		rt
+	}
+
+	fn press(rt: &mut Runtime<State>, key: Key) {
+		rt.key(KeyEvent { key, mods: Mods::default() });
+		rt.frame(0.0);
+	}
+
+	#[test]
+	fn enter_from_a_focused_text_field_submits_the_last_question_field() {
+		let mut state = State::default();
+		state.set_dialog(Some(question(vec![DesktopField {
+			required: true,
+			..field("branch", "Branch", "text")
+		}])));
+		let mut rt = runtime(state);
+		press(&mut rt, Key::Enter);
+		assert_eq!(rt.state.dialog_error, "Branch is required.");
+	}
+
+	#[test]
+	fn enter_advances_through_fields_before_submitting_the_last() {
+		let mut state = State::default();
+		state.set_dialog(Some(question(vec![
+			DesktopField { required: true, ..field("first", "First", "text") },
+			DesktopField { required: true, ..field("second", "Second", "text") },
+		])));
+		let mut rt = runtime(state);
+		press(&mut rt, Key::Text("one".into()));
+		assert_eq!(rt.state.editor("first").unwrap().text, "one");
+		press(&mut rt, Key::Enter);
+		assert!(rt.state.dialog_error.is_empty(), "the first field advances");
+		press(&mut rt, Key::Enter);
+		assert_eq!(rt.state.dialog_error, "Second is required.");
+	}
+
+	#[test]
+	fn mod_enter_mode_requires_the_primary_shortcut() {
+		let mut state = State::default();
+		state.workspace.preferences.question_submit = "mod-enter".into();
+		state.set_dialog(Some(question(vec![DesktopField {
+			required: true,
+			..field("branch", "Branch", "text")
+		}])));
+		let mut rt = runtime(state);
+		press(&mut rt, Key::Enter);
+		assert!(rt.state.dialog_error.is_empty(), "plain Return only advances");
+		rt.key(KeyEvent { key: Key::Enter, mods: Mods { cmd: true, ..Mods::default() } });
+		rt.frame(0.0);
+		assert_eq!(rt.state.dialog_error, "Branch is required.");
+	}
+
+	#[test]
+	fn a_choice_takes_space_and_enter_without_an_accidental_submit() {
+		let mut state = State::default();
+		state.set_dialog(Some(question(vec![
+			DesktopField {
+				options: vec![DesktopChoice { id: "a".into(), label: "Alpha".into() }, DesktopChoice {
+					id:    "b".into(),
+					label: "Beta".into(),
+				}],
+				required: true,
+				..field("choice", "Choice", "select")
+			},
+			DesktopField { required: true, ..field("note", "Note", "text") },
+		])));
+		let mut rt = runtime(state);
+		press(&mut rt, Key::Text(" ".into()));
+		assert!(rt.state.chosen("choice", "a"), "Space selects the focused option");
+		assert!(rt.state.dialog_error.is_empty(), "Space never submits");
+		press(&mut rt, Key::Enter);
+		assert!(rt.state.dialog_error.is_empty(), "Enter selects and advances");
+		press(&mut rt, Key::Enter);
+		assert_eq!(rt.state.dialog_error, "Note is required.");
+	}
+
+	#[test]
+	fn enter_selects_the_focused_choice_before_advancing() {
+		let mut state = State::default();
+		state.set_dialog(Some(question(vec![
+			DesktopField {
+				options: vec![DesktopChoice { id: "a".into(), label: "Alpha".into() }, DesktopChoice {
+					id:    "b".into(),
+					label: "Beta".into(),
+				}],
+				required: true,
+				..field("choice", "Choice", "multi")
+			},
+			DesktopField { required: true, ..field("note", "Note", "text") },
+		])));
+		let mut rt = runtime(state);
+		press(&mut rt, Key::Enter);
+		assert!(rt.state.chosen("choice", "a"), "Enter takes the focused option");
+		assert!(rt.state.dialog_error.is_empty(), "Enter advances instead of submitting");
+	}
+
+	#[test]
+	fn enter_does_not_consent_through_a_checkbox() {
+		let mut state = State::default();
+		state.set_dialog(Some(question(vec![
+			DesktopField { ..field("consent", "Consent", "checkbox") },
+			DesktopField { required: true, ..field("note", "Note", "text") },
+		])));
+		let mut rt = runtime(state);
+		rt.key(KeyEvent { key: Key::Enter, mods: Mods { cmd: true, ..Mods::default() } });
+		rt.frame(0.0);
+		assert!(!rt.state.checked("consent"), "Ctrl+Enter submits without checking");
+		assert_eq!(rt.state.dialog_error, "Note is required.");
+
+		rt.state.dialog_error.clear();
+		rt.update(|_, tx| tx.focus("dialog-initial", true));
+		rt.frame(0.0);
+		press(&mut rt, Key::Enter);
+		assert!(!rt.state.checked("consent"), "Enter only advances");
+		assert!(rt.state.dialog_error.is_empty());
+
+		rt.update(|_, tx| tx.focus("dialog-initial", true));
+		rt.frame(0.0);
+		press(&mut rt, Key::Text(" ".into()));
+		assert!(rt.state.checked("consent"), "Space is the deliberate toggle");
+	}
+
+	#[test]
+	fn shift_enter_keeps_a_line_break_in_a_textarea_question() {
+		let mut state = State::default();
+		state.set_dialog(Some(question(vec![
+			DesktopField { required: true, ..field("notes", "Notes", "textarea") },
+			DesktopField { required: true, ..field("note", "Note", "text") },
+		])));
+		let mut rt = runtime(state);
+		press(&mut rt, Key::Text("a".into()));
+		rt.key(KeyEvent { key: Key::Enter, mods: Mods { shift: true, ..Mods::default() } });
+		rt.frame(0.0);
+		press(&mut rt, Key::Text("b".into()));
+		assert_eq!(rt.state.editor("notes").unwrap().text, "a\nb");
+		assert!(rt.state.dialog_error.is_empty());
+		press(&mut rt, Key::Enter);
+		assert!(rt.state.dialog_error.is_empty(), "Enter advances from the textarea");
+		press(&mut rt, Key::Enter);
+		assert_eq!(rt.state.dialog_error, "Note is required.");
+	}
 }

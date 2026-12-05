@@ -642,6 +642,15 @@ export class RpcClient {
 		};
 	}
 
+	onExtensionUIRequest(listener: (request: RpcExtensionUIRequest) => void): () => void {
+		this.#extensionUiListeners.add(listener);
+		return () => this.#extensionUiListeners.delete(listener);
+	}
+
+	respondToExtensionUI(response: RpcExtensionUIResponse): void {
+		this.#writeFrame(response);
+	}
+
 	/**
 	 * Subscribe to subagent lifecycle frames after setSubagentSubscription("progress" | "events").
 	 */

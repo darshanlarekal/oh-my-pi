@@ -51,6 +51,46 @@ it("keeps every chat, distinct projects with the same name, and updates newer th
 	expect(view.sessions[1].projectPath).toBe("");
 });
 
+it("keeps project group order stable when the active checkout and recency change", () => {
+	const a = box.path("a", "project");
+	const b = box.path("b", "project");
+	const now = Date.now();
+	const rows: SessionInfo[] = [
+		{
+			path: box.path("session-a.jsonl"),
+			id: "session-a",
+			cwd: a,
+			created: new Date(now - 100),
+			modified: new Date(now - 50),
+			messageCount: 2,
+			firstMessage: "Prompt A",
+			allMessagesText: "",
+			size: 100,
+		},
+		{
+			path: box.path("session-b.jsonl"),
+			id: "session-b",
+			cwd: b,
+			created: new Date(now - 40),
+			modified: new Date(now - 10),
+			messageCount: 2,
+			firstMessage: "Prompt B",
+			allMessagesText: "",
+			size: 100,
+		},
+	];
+	const catalog = new DesktopProjects(false);
+	catalog.setListing(rows, false);
+	expect(catalog.snapshot(a, []).projects.map(project => project.path)).toEqual([b, a]);
+
+	// Resuming the older session touches its transcript and switches the
+	// active checkout; neither event may move the group that was clicked.
+	catalog.update(rows[0].path, { ...rows[0], modified: new Date(now + 1_000) });
+	const switched = catalog.snapshot(b, []);
+	expect(switched.sessions[0].projectPath).toBe(a);
+	expect(switched.projects.map(project => project.path)).toEqual([b, a]);
+});
+
 it("merges the explicit session directory with the global picker without duplicating aliases", async () => {
 	const root = box.path("sessions");
 	const bucket = path.join(root, "project");

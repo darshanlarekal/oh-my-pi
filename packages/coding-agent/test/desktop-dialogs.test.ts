@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from "bun:test";
 import type { DesktopBinding, DesktopDialog } from "../src/modes/desktop/binding";
-import { DesktopDialogQueue } from "../src/modes/desktop/dialogs";
+import { createDesktopUIContext, DesktopDialogQueue } from "../src/modes/desktop/dialogs";
 
 interface FakeBinding {
-	binding: DesktopBinding;
+	binding: Pick<DesktopBinding, "setDialog" | "setStatus">;
 	dialogs: (DesktopDialog | null)[];
 	current(): DesktopDialog | null;
 }
@@ -14,21 +14,11 @@ function fakeBinding(): FakeBinding {
 	return {
 		dialogs,
 		binding: {
-			setWorkspace: () => {},
-			setRows: () => {},
-			setRow: () => {},
-			setBusy: () => {},
-			setSwitching: () => {},
-			setProjectOpenError: () => {},
-			setSettingsStatus: () => {},
 			setDialog: dialog => {
 				current = dialog;
 				dialogs.push(dialog);
 			},
 			setStatus: () => {},
-			heartbeat: () => {},
-			close: () => {},
-			exit: () => {},
 		},
 		current: () => current,
 	};
@@ -106,4 +96,15 @@ describe("DesktopDialogQueue", () => {
 		expect(await waiting).toEqual({ kind: "cancel" });
 		expect(fake.current()).toBeNull();
 	});
+});
+
+it("offers a multiline editor and retains line breaks in a textarea answer", async () => {
+	const fake = fakeBinding();
+	const queue = new DesktopDialogQueue(fake.binding);
+	const ui = createDesktopUIContext(fake.binding, queue);
+	const answer = ui.formDialog!('<form><label>Notes<textarea name="notes" required></textarea></label></form>');
+	const dialog = fake.current()!;
+	expect(dialog.fields[0].kind).toBe("textarea");
+	queue.handle({ kind: "answer", value: dialog.id, answers: { [dialog.fields[0].id]: "first\nsecond" } });
+	expect((await answer)?.data).toEqual({ notes: "first\nsecond" });
 });

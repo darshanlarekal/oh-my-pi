@@ -1,38 +1,88 @@
 /**
- * The desktop host: the same `AgentSession` the TUI drives, rendered by the
- * native window and driven by its gestures. It owns the session subscription,
- * the extension UI context and shutdown; it never opens a second process or a
- * client connection.
+ * One desktop chat's runtime. A window can display a different chat without
+ * replacing this session, its transcript subscription, or its extension UI.
  */
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { repoForDisplay } from "@oh-my-pi/pi-natives/vcs";
-import { logger, normalizePathForComparison, resolveEquivalentPath, setLogicalProjectDir } from "@oh-my-pi/pi-utils";
+import { VERSION, logger, resolveEquivalentPath, sanitizeText } from "@oh-my-pi/pi-utils";
+import { markdownFenceFor } from "@oh-my-pi/pi-utils/template";
 import type { Args } from "../../cli/args";
 import type { ModelRegistry } from "../../config/model-registry";
 import { formatModelStringWithRouting } from "../../config/model-resolver";
 import { Settings } from "../../config/settings";
+import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import { setCfgApprovalHost } from "../../internal-urls/cfg-protocol";
 import type { ExtensionUIContext } from "../../extensibility/extensions/types";
-import { rescopeSessionToCwd } from "../../session/cwd-rescope";
+import { getSkillSlashCommandName } from "../../extensibility/skills";
+import { loadSlashCommands } from "../../extensibility/slash-commands";
 import type { AgentSession } from "../../session/agent-session";
 import type { AgentSessionEvent } from "../../session/agent-session-events";
+import { normalizeAutomationCron } from "../../session/automation-cron";
+import { deliverAutomation } from "../../session/automation-delivery";
+import { listAutomationEvents, prepareAutomationEvent } from "../../session/automation-events";
+import { ensureAutomationService } from "../../session/automation-service";
+import { AutomationStore } from "../../session/automation-store";
 import { readSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
-import { initializeExtensions } from "../runtime-init";
-import { formatProviderName } from "../view-model/chrome/format";
-import type { DesktopAction } from "./binding";
-import { desktopBridge, setDesktopActionHandler } from "./bridge";
-import { createDesktopUIContext, DesktopDialogQueue } from "./dialogs";
-import { desktopClosed, notifyDesktopReady, requestDesktopClose, waitForDesktopClose } from "./lifecycle";
-import { DesktopProjects, desktopTitle, openProjectPath } from "./projects";
 import {
+	canAutoCreateWorktree,
+	createSessionWorktree,
+	defaultSessionWorktreeBranch,
+} from "../../session/session-worktree";
+import { initializeExtensions } from "../runtime-init";
+import { buildSkillCommandPrompt } from "../skill-command";
+import { formatProviderName } from "../view-model/chrome/format";
+import { DesktopAgentMode } from "./agent-mode";
+import { changeDesktopAutomation, describeDesktopAutomations, resolveDesktopAutomationTiming } from "./automations";
+import type { DesktopAction, DesktopContextUsage, DesktopProvider, DesktopTerminal } from "./binding";
+import { desktopBridge, setDesktopActionHandler } from "./bridge";
+import { readDesktopCompletion } from "./completion";
+import {
+	exportDesktopContext,
+	readDesktopContextBody,
+	readDesktopContextPage,
+	readDesktopContextUsage,
+} from "./context";
+import { createDesktopUIContext, DesktopDialogQueue } from "./dialogs";
+import { desktopClosed, notifyDesktopReady, waitForDesktopClose } from "./lifecycle";
+import { exportDesktopSession } from "./export-session";
+import { applyDesktopExtensionAction, readDesktopExtensions, watchDesktopExtensions } from "./extensions";
+import {
+	applyDesktopServerAction,
+	applyDesktopWorktreeAction,
+	readDesktopServer,
+	readDesktopWorktrees,
+} from "./maintenance";
+import {
+	applyDesktopModelFavorite,
+	applyDesktopModelVisibility,
+	isDesktopModelHidden,
+	readDesktopModels,
+} from "./models";
+import { DesktopPairingController } from "./pairing";
+import { DesktopProjects, desktopTitle, openProjectPath } from "./projects";
+import { prepareDesktopPrompt } from "./prompt-input";
+import { DesktopProviderLogin } from "./provider-login";
+import { DesktopSessionLibrary } from "./session-library";
+import { postDesktopPreparedNew } from "./session-wire";
+import {
+	applyDesktopBrowserPreference,
 	applyDesktopPreference,
+	applyDesktopProviderAction,
+	readDesktopBrowserPreferences,
 	readDesktopPreferences,
 	readDesktopProjectPaths,
+	readDesktopProviders,
 	rememberDesktopProject,
 } from "./settings";
+import { SavedDesktopTerminal } from "./saved-terminal";
+import { desktopBuiltin, executeDesktopBuiltin } from "./slash";
+import { readDesktopSessionServers, writeDesktopSessionServers } from "./session-sources";
+import { DesktopSideQuestions } from "./side-questions";
+import { DesktopTerminalController } from "./terminal";
 import { DesktopTranscript } from "./transcript";
+import { readDesktopPane } from "./workspace";
 
 /** What `runRootCommand` hands the desktop dispatcher. */
 export interface DesktopModeOptions {
@@ -62,7 +112,22 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 	const manager = session.sessionManager;
 	const { parsedArgs, modelRegistry, settings } = options;
 	const history = new DesktopProjects(!parsedArgs.noSession);
+	const library = new DesktopSessionLibrary(settings, session, history);
+	const publishTerminal = (state: DesktopTerminal) => binding.setTerminal(state);
+	const terminal = parsedArgs.noSession
+		? new DesktopTerminalController(publishTerminal)
+		: new SavedDesktopTerminal(
+				publishTerminal,
+				() => manager.getSessionId(),
+				async () => {
+					await manager.ensureOnDisk();
+					publishWorkspace();
+					void refreshCurrentSession();
+				},
+			);
+	const scheduler = session.scheduledPrompts;
 	const runtimeReady = Promise.withResolvers<void>();
+	let ready = false;
 	const sessionDir = parsedArgs.sessionDir ? path.resolve(parsedArgs.sessionDir) : undefined;
 	const launchSessionId = manager.getSessionId();
 	const pendingSessionReads = new Map<string, symbol>();
@@ -71,48 +136,137 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 	let projectIdentity = resolveEquivalentPath(projectPath);
 	let branch = "";
 	let branchVersion = 0;
-	let switching = false;
+	let extensionTransitions = 0;
 	let openedProject = "";
+	let providers: DesktopProvider[] = [];
+	let worktreesRequest = 0;
+	let serverRequest = 0;
+	let refreshingModels = false;
+	let regeneratingTitle = false;
+	let sideQuestionSessionId = launchSessionId;
+	let contextUsage: DesktopContextUsage | undefined;
+	let stopExtensionView: (() => void) | undefined;
+	let pendingCompletion: AbortController | undefined;
+	const providerLogin = new DesktopProviderLogin(session, login => {
+		if (!closed && !desktopClosed.aborted) binding.setProviderLogin(login);
+	});
+	const skillPromptContext = {
+		session,
+		skillCommands: {
+			get: (name: string) =>
+				session.skillsSettings?.enableSkillCommands
+					? session.skills.find(skill => getSkillSlashCommandName(skill) === name)
+					: undefined,
+		},
+	};
+
+	const publishContextUsage = (force = false): void => {
+		if (closed || session.isDisposed) return;
+		const next = readDesktopContextUsage(session);
+		if (!force && contextUsage && next.used === contextUsage.used && next.limit === contextUsage.limit) return;
+		contextUsage = next;
+		binding.setContextUsage(next);
+	};
+
+	const sessionIsCurrent = (id: string): boolean =>
+		!closed && !desktopClosed.aborted && !session.isDisposed && manager.getSessionId() === id;
+
+	const canUseWindow = () => !closed && !desktopClosed.aborted;
+	const sideQuestions = new DesktopSideQuestions(session, update => {
+		if (canUseWindow()) binding.updateSideQuestions(update);
+	});
+	const pairing = new DesktopPairingController(
+		{ session, sessionManager: manager, settings },
+		snapshot => {
+			if (canUseWindow()) binding.setPairing(snapshot);
+		},
+		() =>
+			ready &&
+			extensionTransitions === 0 &&
+			sessionIsCurrent(manager.getSessionId()) &&
+			!session.isSessionTransitioning,
+	);
+
+	const readProviders = (): DesktopProvider[] =>
+		readDesktopProviders(session.settings, modelRegistry, session.sessionId, session.model?.provider);
+
+	const closeExtensionView = (): void => {
+		stopExtensionView?.();
+		stopExtensionView = undefined;
+	};
+
+	const displayContext = () => {
+		const saved = session.buildTranscriptSessionContext({
+			includeMessageEntryIds: true,
+			keepInFlightToolCalls: session.isStreaming,
+		});
+		return saved.messages.length > 0 ? saved : { messages: session.agent.state.messages, messageEntryIds: undefined };
+	};
+
+	/** Rebuild after the settled turn is persisted, never per token. */
+	const reconcileTranscript = async (): Promise<void> => {
+		const sessionId = manager.getSessionId();
+		try {
+			await session.settleInFlightMessagePersistence();
+			if (sessionIsCurrent(sessionId) && !session.isStreaming) {
+				const { messages, messageEntryIds } = displayContext();
+				transcript.reconcile(messages, messageEntryIds);
+			}
+		} catch (error) {
+			logger.warn("Desktop could not rebuild the transcript", { error: errorMessage(error) });
+		}
+	};
 
 	let startOnHome = parsedArgs.resume === true && !parsedArgs.noSession && !parsedArgs.fork;
 	const publishWorkspace = (committedSwitch = false): void => {
-		if (closed || (switching && !committedSwitch) || manager.getCwd() !== projectPath) return;
+		if (closed || manager.getCwd() !== projectPath) return;
 		const model = session.model;
 		const title = manager.getSessionName()?.trim();
+		const file = manager.isSessionOnDisk() ? (manager.getSessionFile() ?? "") : "";
 		const projects = history.snapshot(projectIdentity, readDesktopProjectPaths(settings));
+		const label = title
+			? desktopTitle(title)
+			: file
+				? projects.sessions.find(row => row.id === file)?.label
+				: undefined;
 		binding.setWorkspace({
-			title: title ? desktopTitle(title) : "New session",
+			title: label ?? "New session",
 			projectName: path.basename(projectIdentity) || projectIdentity,
 			projectPath: projectIdentity,
 			branch,
-			activeSessionId: manager.isSessionOnDisk() ? (manager.getSessionFile() ?? "") : "",
+			activeSessionId: file,
+			sessionId: manager.getSessionId(),
 			modelId: model ? formatModelStringWithRouting(model) : "",
 			modelLabel: model?.name || model?.id || "",
 			modelProvider: model ? formatProviderName(model.provider) : "",
 			effortId: session.configuredThinkingLevel() ?? "",
+			planAvailable: agentMode.available,
+			planActive: agentMode.planning,
 			startOnHome,
 			efforts: session.getAvailableEffortSelectors().map(id => ({
 				id,
 				label: id[0].toUpperCase() + id.slice(1),
 			})),
 			...projects,
+			sessionServers: readDesktopSessionServers(session.settings),
 			preferences: readDesktopPreferences(session.settings),
+			browserPreferences: readDesktopBrowserPreferences(session.settings),
+			providers,
+			version: VERSION,
 			openedProject,
 			projectsLoading: history.loading,
 			sessionSwitched: committedSwitch,
-			models: modelRegistry.getAvailable().map(candidate => ({
-				id: formatModelStringWithRouting(candidate),
-				label: candidate.name || candidate.id,
-				provider: formatProviderName(candidate.provider),
-			})),
+			models: readDesktopModels(session.settings, modelRegistry),
 		});
 		startOnHome = false;
 		openedProject = "";
 	};
+	const agentMode = new DesktopAgentMode(session, dialogs, sessionIsCurrent, () => publishWorkspace());
 
 	const loadHistory = async (): Promise<void> => {
 		try {
 			const listing = await SessionManager.listAllForPicker(undefined, sessionDir);
+			await library.load();
 			if (closed) return;
 			history.setListing(listing.sessions, true);
 			publishWorkspace();
@@ -150,7 +304,6 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 	};
 
 	const refreshCurrentSession = async (): Promise<void> => {
-		if (switching) return;
 		if (parsedArgs.noSession) {
 			publishWorkspace();
 			return;
@@ -162,7 +315,7 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 		} catch (error) {
 			logger.warn("Desktop could not flush the session", { error: errorMessage(error) });
 		}
-		if (!closed && !switching && manager.getSessionId() === sessionId) {
+		if (!closed && manager.getSessionId() === sessionId) {
 			await refreshSession(manager.getSessionFile());
 		} else {
 			await refreshSession(file);
@@ -172,19 +325,25 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 	const syncSession = (committedSwitch = false): void => {
 		if (closed) return;
 		const cwd = manager.getCwd();
+		if (committedSwitch || cwd !== projectPath) terminal.close();
 		if (cwd !== projectPath) {
 			projectPath = cwd;
 			projectIdentity = resolveEquivalentPath(cwd);
 			branch = "";
 			void refreshBranch();
 		}
-		transcript.hydrate(session.agent.state.messages);
+		const { messages, messageEntryIds } = displayContext();
+		transcript.hydrate(messages, messageEntryIds);
 		binding.setBusy(session.isStreaming);
+		if (providers.length > 0) providers = readProviders();
 		publishWorkspace(committedSwitch);
+		publishContextUsage(true);
+		publishSchedule();
+		if (committedSwitch) closeExtensionView();
 		void refreshSession(manager.getSessionFile());
 	};
 
-	const writeSetting = <T>(write: () => Promise<T>): Promise<T> => {
+	const serializeWrite = <T>(write: () => Promise<T>): Promise<T> => {
 		const pending = pendingSettings.then(write);
 		pendingSettings = pending.then(
 			() => {},
@@ -193,89 +352,101 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 		return pending;
 	};
 
-	const switchSession = async (action: DesktopAction): Promise<void> => {
-		if (switching) return;
-		switching = true;
-		const previousId = manager.getSessionId();
-		const previousFile = manager.getSessionFile();
-		const isNew = action.kind === "new";
-		const description = isNew ? "start a new session" : "resume the session";
-		let committed = false;
-		try {
-			await runtimeReady.promise;
-			if (closed || desktopClosed.aborted) return;
-			if (session.isDisposed) throw new Error("The agent session has closed.");
-			await pendingSettings;
-			const previousCwd = manager.getCwd();
-			const cwd = isNew && action.value ? await openProjectPath(action.value) : previousCwd;
-			const migrating = normalizePathForComparison(cwd) !== normalizePathForComparison(previousCwd);
-			if (!isNew && parsedArgs.noSession) throw new Error("Saved sessions are disabled by --no-session.");
-			await session.settings.flush();
-			await session.loadDeferredExtensions();
-			if (closed || desktopClosed.aborted) return;
+	const openExtensionView = (action: DesktopAction): void => {
+		closeExtensionView();
+		const activeId = manager.getSessionId();
+		const requestId = action.answers.requestId;
+		let disposed = false;
+		let reading = false;
+		let dirty = false;
+		const current = () => !disposed && sessionIsCurrent(activeId);
+		const publish = async (toggle?: DesktopAction): Promise<void> => {
+			dirty = true;
+			if (reading || !current()) return;
+			reading = true;
+			try {
+				while (dirty && current()) {
+					dirty = false;
+					const write = toggle;
+					toggle = undefined;
+					const next = write
+						? await serializeWrite(() => {
+								if (!sessionIsCurrent(activeId)) throw new Error("The active session changed.");
+								return applyDesktopExtensionAction(session, write);
+							})
+						: await readDesktopExtensions(session, action);
+					if (current()) binding.setExtensions(next);
+				}
+			} catch (error) {
+				if (current()) binding.setExtensions({ requestId, rows: [], configPath: "", error: errorMessage(error) });
+			} finally {
+				reading = false;
+			}
+		};
+		void publish(action.kind === "extensions-toggle" ? action : undefined);
+		const unsubscribe = watchDesktopExtensions(session, () => void publish());
+		stopExtensionView = () => {
+			disposed = true;
+			unsubscribe();
+		};
+	};
 
-			const warnings: string[] = [];
-			let scopeWarning: string | undefined;
-			const applyCwd = async (target: string): Promise<void> => {
-				scopeWarning = undefined;
-				setLogicalProjectDir(target);
-				scopeWarning = await rescopeSessionToCwd(session, session.settings, target, {
-					restore: target === previousCwd,
-				});
-			};
-			const switched = isNew
-				? await session.newSession(
-						migrating ? { cwd, sessionDir, onCwdChange: applyCwd } : sessionDir ? { sessionDir } : undefined,
-					)
-				: await session.switchSession(action.value, {
-						requireExisting: true,
-						onCwdChange: async target => {
-							await applyCwd(target);
-							return true;
-						},
-						onModelFallback: warning => warnings.push(warning),
-					});
-			if (!switched) {
-				binding.setStatus(isNew ? "New session was cancelled." : "Session switch was cancelled.");
-				return;
-			}
-			if (scopeWarning) warnings.push(scopeWarning);
-			if (!isNew) {
-				const recorded = manager.getRecordedCwd();
-				const current = manager.getCwd();
-				if (recorded && normalizePathForComparison(recorded) !== normalizePathForComparison(current)) {
-					warnings.push(`Session directory ${recorded} is unavailable; continuing in ${current}.`);
+	const publishSchedule = (): void => {
+		if (canUseWindow()) {
+			binding.setAutomationSchedule(
+				manager.getSessionId(),
+				ready && Boolean(session.model) && !session.isDisposed,
+				describeDesktopAutomations(scheduler.prompts),
+			);
+		}
+	};
+	const unsubscribeSchedule = scheduler.subscribe(publishSchedule);
+
+	const syncScheduler = (): void => {
+		if (ready && !closed && !desktopClosed.aborted && session.model && !session.isDisposed) {
+			scheduler.start();
+		} else {
+			scheduler.stop();
+		}
+		publishSchedule();
+	};
+
+	const prepareNewTab = async (action: DesktopAction): Promise<void> => {
+		const requestId = action.answers.requestId;
+		let worktreePath: string | undefined;
+		try {
+			await pendingSettings;
+			if (!canUseWindow()) return;
+			let cwd = await openProjectPath(action.value || manager.getCwd());
+			if (
+				action.answers.worktree === "true" ||
+				(action.answers.worktree !== "false" && readDesktopPreferences(session.settings).defaultWorktree)
+			) {
+				if (await canAutoCreateWorktree(cwd, session.settings)) {
+					const worktree = await createSessionWorktree(
+						cwd,
+						session.settings,
+						`${defaultSessionWorktreeBranch()}-${crypto.randomUUID().slice(0, 8)}`,
+						{ keepChanges: false },
+					);
+					cwd = worktreePath = worktree.path;
+				} else if (action.answers.worktree === "true") {
+					throw new Error("Choose a primary Git checkout with at least one commit.");
 				}
 			}
-			committed = true;
-			syncSession(true);
-			if (warnings.length > 0) binding.setStatus(warnings.join("\n"));
-			else binding.setStatus("");
+			postDesktopPreparedNew({ requestId, cwd, worktreePath });
 		} catch (error) {
-			if (closed) return;
-			const recovery = session.isDisposed ? " Close and reopen the workspace." : "";
-			binding.setStatus(`Could not ${description}: ${errorMessage(error)}${recovery}`);
-		} finally {
-			switching = false;
-			if (!closed) {
-				binding.setSwitching(false);
-				if (!committed) {
-					// A failed scope change leaves the outgoing chat active. A later initialization
-					// failure can occur after the new transcript is committed; show it without
-					// treating the failed action as permission to submit a prompt.
-					if (!session.isDisposed && manager.getSessionId() !== previousId) syncSession();
-					else {
-						binding.setBusy(session.isStreaming);
-						publishWorkspace();
-					}
-				}
-				if (previousFile !== manager.getSessionFile()) void refreshSession(previousFile);
-			}
+			postDesktopPreparedNew({ requestId, worktreePath, error: errorMessage(error) });
 		}
 	};
 
 	const stopForClose = (): void => {
+		pendingCompletion?.abort();
+		providerLogin.cancel();
 		dialogs.shutdown();
+		closeExtensionView();
+		terminal.close();
+		scheduler.stop();
 		if (session.isStreaming) void session.abort({ reason: "user interrupt" }).catch(() => {});
 	};
 	desktopClosed.addEventListener("abort", stopForClose, { once: true });
@@ -287,13 +458,21 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 				binding.setBusy(true);
 				binding.setStatus("");
 				break;
-			case "agent_end":
+			case "agent_end": {
 				binding.setBusy(false);
 				binding.setStatus("");
-				transcript.hydrate(session.agent.state.messages);
+				void reconcileTranscript();
+				publishContextUsage();
+				const last = event.messages.findLast(message => message.role === "assistant");
+				binding.turnFinished(
+					last?.stopReason === "stop" &&
+						last.content.some(part => part.type === "text" && part.text.trim() !== ""),
+				);
 				void refreshBranch();
 				break;
+			}
 			case "turn_end":
+				publishContextUsage();
 				void refreshCurrentSession();
 				break;
 			case "notice":
@@ -306,6 +485,11 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 				if (!event.success) binding.setStatus(`Retry failed: ${event.finalError ?? "unknown error"}`);
 				break;
 			case "model_changed":
+				if (providers.length > 0) providers = readProviders();
+				syncScheduler();
+				publishWorkspace();
+				publishContextUsage();
+				break;
 			case "thinking_level_changed":
 				publishWorkspace();
 				break;
@@ -324,6 +508,7 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 		publishWorkspace();
 		void refreshCurrentSession();
 	});
+	const unsubscribeSettings = settings.onLayersChange(() => publishWorkspace());
 
 	const handleAction = async (action: DesktopAction): Promise<void> => {
 		if (closed) return;
@@ -333,27 +518,178 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 			case "edit":
 				dialogs.handle(action);
 				return;
-			case "quit":
-				requestDesktopClose();
-				return;
-			case "new":
-			case "resume":
-				await switchSession(action);
+			case "prepare-new-tab":
+				await prepareNewTab(action);
 				return;
 			default:
 				break;
 		}
 		await runtimeReady.promise;
-		if (closed || desktopClosed.aborted || switching) return;
-		if (session.isDisposed && action.kind !== "project-open") {
-			binding.setStatus("Close and reopen the workspace to continue.");
+		if (closed || desktopClosed.aborted) return;
+		if (
+			action.kind === "provider-login-open" ||
+			action.kind === "provider-login-input" ||
+			action.kind === "provider-login-cancel"
+		) {
+			providerLogin.handle(action);
+			return;
+		}
+		if (action.kind === "extensions-close") {
+			closeExtensionView();
 			return;
 		}
 		try {
+			if (action.kind === "browser-tool" || action.kind === "browser-open-links") {
+				const id = manager.getSessionId();
+				await serializeWrite(async () => {
+					if (!sessionIsCurrent(id)) return;
+					try {
+						await applyDesktopBrowserPreference(session.settings, action);
+					} catch (error) {
+						binding.setSettingsStatus(errorMessage(error));
+					}
+					publishWorkspace();
+				});
+				return;
+			}
+			if (action.kind.startsWith("pairing-")) {
+				await pairing.handle(action);
+				return;
+			}
 			switch (action.kind) {
+				case "terminal-open":
+				case "terminal-new":
+				case "terminal-select":
+					if (session.isSessionTransitioning || session.isDisposed) {
+						binding.setTerminal({
+							id: action.value,
+							state: "error",
+							lines: [],
+							status: "Wait for the active workspace.",
+						});
+						return;
+					}
+					await terminal.handle(projectPath, action);
+					return;
+				case "terminal-input":
+				case "terminal-resize":
+				case "terminal-close":
+				case "terminal-hide":
+				case "terminal-rename":
+				case "terminal-suspend":
+				case "terminal-resume":
+					await terminal.handle(projectPath, action);
+					return;
+				case "workspace-pane": {
+					const cwd = projectPath;
+					if (session.isDisposed || manager.getCwd() !== cwd) return;
+					const panel = await readDesktopPane(cwd, action);
+					if (!closed && manager.getCwd() === cwd) binding.setPane(panel);
+					return;
+				}
+				case "composer-complete": {
+					const activeId = manager.getSessionId();
+					if (!sessionIsCurrent(activeId)) return;
+					pendingCompletion?.abort();
+					const controller = new AbortController();
+					pendingCompletion = controller;
+					try {
+						const panel = await readDesktopCompletion(session, action, controller.signal);
+						if (!controller.signal.aborted && sessionIsCurrent(activeId)) binding.setPane(panel);
+					} catch (error) {
+						if (!controller.signal.aborted && sessionIsCurrent(activeId)) {
+							binding.setPane({
+								requestId: action.answers.requestId ?? "",
+								kind: "composer-complete",
+								path: "",
+								entries: [],
+								text: "",
+								error: errorMessage(error),
+								truncated: false,
+							});
+						}
+					} finally {
+						if (pendingCompletion === controller) pendingCompletion = undefined;
+					}
+					return;
+				}
+				default:
+					break;
+			}
+			if (action.kind === "btw-history") {
+				await sideQuestions.history();
+				return;
+			}
+			if (action.kind === "btw-ask") {
+				await sideQuestions.ask(action.value, action.answers.topic);
+				return;
+			}
+			if (action.kind === "btw-stop") {
+				sideQuestions.cancel();
+				return;
+			}
+			if (session.isDisposed && action.kind !== "project-open") {
+				const message = "Close and reopen the session to continue.";
+				if (action.kind === "send") binding.setSendResult(message);
+				else if (action.kind.startsWith("session-")) binding.setSessionStatus(message);
+				else if (action.kind === "project-open") binding.setProjectOpenError(message);
+				return;
+			}
+			switch (action.kind) {
+				case "worktrees-refresh":
+				case "worktrees-create":
+				case "worktrees-remove": {
+					const id = manager.getSessionId();
+					const request = ++worktreesRequest;
+					const next =
+						action.kind === "worktrees-refresh"
+							? await pendingSettings.then(() =>
+									sessionIsCurrent(id) ? readDesktopWorktrees(session) : undefined,
+								)
+							: await serializeWrite(() =>
+									sessionIsCurrent(id)
+										? applyDesktopWorktreeAction(session, action)
+										: Promise.resolve(undefined),
+								);
+					if (next && request === worktreesRequest && sessionIsCurrent(id)) binding.setWorktrees(next);
+					return;
+				}
+				case "server-refresh":
+				case "server-start": {
+					const id = manager.getSessionId();
+					const cwd = manager.getCwd();
+					const request = ++serverRequest;
+					const next =
+						action.kind === "server-refresh"
+							? await pendingSettings.then(() => (sessionIsCurrent(id) ? readDesktopServer(cwd) : undefined))
+							: await serializeWrite(() =>
+									sessionIsCurrent(id) ? applyDesktopServerAction(cwd, action) : Promise.resolve(undefined),
+								);
+					if (next && request === serverRequest && sessionIsCurrent(id)) binding.setServer(next);
+					return;
+				}
+				case "context-view":
+					binding.setContextPage(readDesktopContextPage(session, action));
+					return;
+				case "context-body":
+					binding.setContextBody(readDesktopContextBody(session, action));
+					return;
+				case "prompt-history":
+					binding.setPromptHistory({ requestId: action.value, prompts: transcript.promptHistory() });
+					return;
+				case "prompt-jump": {
+					const rowId = transcript.revealPrompt(action.value);
+					if (rowId) binding.revealPrompt(rowId);
+					else binding.setStatus("That prompt is no longer in this session’s history.");
+					return;
+				}
+				case "extensions-list":
+				case "extensions-toggle":
+					openExtensionView(action);
+					return;
 				case "project-open": {
 					try {
-						openedProject = await writeSetting(async () => {
+						openedProject = await serializeWrite(async () => {
 							const cwd = await openProjectPath(action.value);
 							await rememberDesktopProject(settings, cwd);
 							return cwd;
@@ -365,24 +701,381 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 					return;
 				}
 				case "setting": {
-					binding.setSettingsStatus("");
+					const section =
+						action.value === "defaultModelId" || action.value === "titleModelId" ? "models" : undefined;
+					binding.setSettingsStatus("", section);
 					try {
-						await writeSetting(() =>
-							applyDesktopPreference(
-								session.settings,
-								session,
-								modelRegistry,
-								action.value,
-								action.answers.value,
-							),
+						await serializeWrite(() =>
+							action.value === "sessionServers"
+								? writeDesktopSessionServers(settings, action.answers.value)
+								: applyDesktopPreference(
+										session.settings,
+										session,
+										modelRegistry,
+										action.value,
+										action.answers.value,
+									),
 						);
 					} catch (error) {
-						if (!closed) binding.setSettingsStatus(errorMessage(error));
+						if (!closed) binding.setSettingsStatus(errorMessage(error), section);
 					} finally {
 						publishWorkspace();
 					}
 					return;
 				}
+				case "refresh-providers": {
+					const id = manager.getSessionId();
+					try {
+						await modelRegistry.authStorage.credentials.reload();
+						if (sessionIsCurrent(id)) {
+							providers = readProviders();
+							if (modelRegistry.getError()) {
+								binding.setSettingsStatus(
+									"OMP could not load models.yml. Fix the file and refresh models.",
+									"providers",
+								);
+							}
+							publishWorkspace();
+						}
+					} catch {
+						if (sessionIsCurrent(id)) {
+							binding.setSettingsStatus(
+								"Could not load provider credentials. Reopen Settings to try again.",
+								"providers",
+							);
+						}
+					}
+					return;
+				}
+				case "provider-login": {
+					const id = manager.getSessionId();
+					binding.setSettingsStatus("", "providers");
+					try {
+						const message = await providerLogin.start(action.value);
+						if (message && sessionIsCurrent(id)) binding.setSettingsStatus(message, "providers");
+					} catch (error) {
+						if (sessionIsCurrent(id)) binding.setSettingsStatus(errorMessage(error), "providers");
+					} finally {
+						if (sessionIsCurrent(id)) {
+							providers = readProviders();
+							publishWorkspace();
+						}
+					}
+					return;
+				}
+				case "provider-key":
+				case "provider-remove-key":
+				case "provider-use-account":
+				case "provider-remove-account":
+				case "provider-enabled": {
+					binding.setSettingsStatus("", "providers");
+					const id = manager.getSessionId();
+					try {
+						const message = await serializeWrite(() => {
+							if (!sessionIsCurrent(id)) throw new Error("The active session changed.");
+							return applyDesktopProviderAction(action, session, modelRegistry);
+						});
+						if (sessionIsCurrent(id)) binding.setSettingsStatus(message, "providers");
+					} catch (error) {
+						if (sessionIsCurrent(id)) binding.setSettingsStatus(errorMessage(error), "providers");
+					} finally {
+						if (sessionIsCurrent(id)) {
+							providers = readProviders();
+							publishWorkspace();
+						}
+					}
+					return;
+				}
+				case "model-picker-refresh":
+					publishWorkspace();
+					return;
+				case "model-favorite": {
+					const id = manager.getSessionId();
+					try {
+						await serializeWrite(async () => {
+							if (sessionIsCurrent(id)) await applyDesktopModelFavorite(session.settings, modelRegistry, action);
+						});
+					} catch (error) {
+						if (sessionIsCurrent(id)) binding.setStatus(errorMessage(error));
+					} finally {
+						if (sessionIsCurrent(id)) publishWorkspace();
+					}
+					return;
+				}
+				case "model-visibility":
+				case "model-visibility-provider":
+				case "model-visibility-reset": {
+					const id = manager.getSessionId();
+					binding.setSettingsStatus("", "models");
+					try {
+						const message = await serializeWrite(() => {
+							if (!sessionIsCurrent(id)) throw new Error("The active session changed.");
+							return applyDesktopModelVisibility(session.settings, modelRegistry, action);
+						});
+						if (sessionIsCurrent(id)) binding.setSettingsStatus(message, "models");
+					} catch (error) {
+						if (sessionIsCurrent(id)) binding.setSettingsStatus(errorMessage(error), "models");
+					} finally {
+						publishWorkspace();
+					}
+					return;
+				}
+				case "refresh-models": {
+					if (refreshingModels) return;
+					refreshingModels = true;
+					const id = manager.getSessionId();
+					binding.setSettingsStatus("Refreshing model catalog…", "models");
+					try {
+						await serializeWrite(async () => {
+							if (!sessionIsCurrent(id)) return;
+							await modelRegistry.authStorage.credentials.reload();
+							await modelRegistry.refresh("online", { refreshCommandCredentials: true });
+							await session.refreshScopedModels();
+						});
+						if (sessionIsCurrent(id)) {
+							const failures = modelRegistry.getDiscoveryFailures({ runtimeOnly: false });
+							binding.setSettingsStatus(
+								modelRegistry.getError()
+									? "OMP could not load models.yml. Fix the file and refresh models."
+									: failures.length > 0
+										? `Model refresh did not complete for: ${failures.map(({ provider }) => provider).join(", ")}.`
+										: "Model catalog refreshed.",
+								"models",
+							);
+						}
+					} catch {
+						if (sessionIsCurrent(id)) binding.setSettingsStatus("Could not refresh the model catalog.", "models");
+					} finally {
+						refreshingModels = false;
+						if (sessionIsCurrent(id)) {
+							if (providers.length > 0) providers = readProviders();
+							publishWorkspace();
+						}
+					}
+					return;
+				}
+				case "session-rename":
+				case "session-pin":
+				case "session-archive": {
+					try {
+						await serializeWrite(() => library.apply(action));
+						publishWorkspace();
+						binding.setSessionStatus("");
+					} catch (error) {
+						binding.setSessionStatus(errorMessage(error));
+					}
+					return;
+				}
+				case "session-regenerate-title": {
+					const id = manager.getSessionId();
+					if (
+						action.value !== id ||
+						!manager.isSessionOnDisk() ||
+						session.isSessionTransitioning ||
+						regeneratingTitle
+					)
+						return;
+					regeneratingTitle = true;
+					binding.setStatus("Regenerating title…");
+					let status = "";
+					try {
+						const generation = session.renameTitle(undefined, desktopClosed);
+						const revision = manager.titleRevision;
+						const title = await generation;
+						if (!sessionIsCurrent(id) || manager.titleRevision !== revision) return;
+						if (!title) {
+							status =
+								title === null
+									? "Could not generate a title. Use Rename to set one."
+									: "Title generation cancelled.";
+						} else if (!(await manager.setSessionName(title, "user"))) {
+							status = "Could not save the generated title.";
+						}
+					} catch (error) {
+						status = errorMessage(error);
+					} finally {
+						regeneratingTitle = false;
+						if (sessionIsCurrent(id)) binding.setStatus(status);
+					}
+					return;
+				}
+				case "context-export":
+				case "session-export": {
+					const raw = action.kind === "context-export";
+					const activeId = manager.getSessionId();
+					try {
+						if (!raw && (!manager.isSessionOnDisk() || manager.getSessionFile() !== action.value)) {
+							throw new Error("Open the saved session before exporting it.");
+						}
+						const selectedByPicker = Boolean(action.answers.path);
+						let destination = action.answers.path;
+						if (!destination) {
+							const result = await dialogs.present({
+								title: raw ? "Export raw session" : "Export session as HTML",
+								fields: [
+									{
+										id: "path",
+										label: raw ? "Absolute path for a new JSONL file" : "Absolute path for a new HTML file",
+										kind: "text",
+										options: [],
+										value: "",
+										required: true,
+									},
+								],
+							});
+							if (result.kind === "cancel") {
+								if (!raw) binding.setSessionStatus("");
+								return;
+							}
+							destination = result.answers.path;
+						}
+						const exported = await serializeWrite(() => {
+							if (!sessionIsCurrent(activeId) || (!raw && manager.getSessionFile() !== action.value)) {
+								throw new Error("The active session changed before export.");
+							}
+							return raw
+								? exportDesktopContext(session, destination, selectedByPicker)
+								: exportDesktopSession(session, destination, selectedByPicker);
+						});
+						if (!raw) binding.setSessionStatus("");
+						binding.setStatus(`Exported to ${exported}`);
+					} catch (error) {
+						if (raw) binding.setStatus(`Export failed: ${errorMessage(error)}`);
+						else binding.setSessionStatus(errorMessage(error));
+					}
+					return;
+				}
+				case "automation-run": {
+					if (
+						!sessionIsCurrent(action.answers.sessionId) ||
+						session.isSessionTransitioning ||
+						session.isCompacting ||
+						session.isStreaming ||
+						session.isRunActive ||
+						session.hasAdmittedSubmission ||
+						!session.model
+					)
+						return;
+					using store = AutomationStore.openExisting();
+					const job = store?.get(action.value);
+					const file = manager.getSessionFile();
+					if (
+						!store ||
+						!job ||
+						job.session_id !== manager.getSessionId() ||
+						!file ||
+						job.file !== resolveEquivalentPath(file) ||
+						job.cwd !== projectIdentity ||
+						!manager.claimExactJournal()
+					)
+						return;
+					const token = store.claim(job);
+					if (!token) return;
+					let failure = "";
+					try {
+						await deliverAutomation(session, job);
+					} catch (error) {
+						failure = errorMessage(error);
+					} finally {
+						store.finish(job.id, token, failure ? "failed" : "completed", failure);
+					}
+					if (failure && sessionIsCurrent(job.session_id)) binding.setStatus(`Automation failed: ${failure}`);
+					return;
+				}
+				case "automation-add":
+				case "automation-events":
+				case "automation-change": {
+					const { requestId, sessionId, operation, trigger, when, repeat, text, zone, server, event, eventArgs } =
+						action.answers;
+					const current = () => sessionIsCurrent(sessionId) && !session.isSessionTransitioning;
+					try {
+						if (!current()) throw new Error("The target session has changed.");
+						if (action.kind === "automation-events") {
+							const names = await listAutomationEvents(server ?? "", modelRegistry.authStorage, desktopClosed);
+							if (!current()) throw new Error("The target session has changed.");
+							if (!names.length) throw new Error("This server has no push events with a usable schema.");
+							binding.setAutomationResult(requestId, "", names);
+							return;
+						}
+						if (action.kind === "automation-add") {
+							if (parsedArgs.noSession)
+								throw new Error("Save the chat before scheduling a background automation.");
+							if (!text?.trim()) throw new Error("Write the prompt to schedule.");
+							if (!session.model)
+								throw new Error("Select a model in this chat before scheduling an automation.");
+							const timing =
+								trigger === "cron"
+									? { kind: "cron" as const, cron: normalizeAutomationCron(when ?? "", zone ?? "") }
+									: trigger === "event"
+										? {
+												kind: "event" as const,
+												event: await prepareAutomationEvent(
+													server ?? "",
+													event ?? "",
+													eventArgs ?? "",
+													modelRegistry.authStorage,
+													desktopClosed,
+												),
+											}
+										: {
+												kind: "time" as const,
+												...(await resolveDesktopAutomationTiming(when, repeat ?? "", () =>
+													session.resolveRateLimitResetAt(AbortSignal.timeout(10_000)),
+												)),
+											};
+							if (!current()) throw new Error("The target session has changed.");
+							if (!manager.claimExactJournal())
+								throw new Error("This chat is already open for writing in another OMP process.");
+							await manager.ensureOnDisk();
+							await manager.flush();
+							const file = manager.getSessionFile();
+							const cwd = resolveEquivalentPath(manager.getCwd());
+							const headerCwd = manager.getHeader()?.cwd;
+							if (
+								!current() ||
+								!file ||
+								!manager.isSessionOnDisk() ||
+								!headerCwd ||
+								resolveEquivalentPath(headerCwd) !== cwd
+							) {
+								throw new Error("Save the chat in its current project before scheduling an automation.");
+							}
+							using store = new AutomationStore();
+							await ensureAutomationService(desktopClosed);
+							if (
+								!current() ||
+								manager.getSessionFile() !== file ||
+								resolveEquivalentPath(manager.getCwd()) !== cwd
+							) {
+								throw new Error("The target session has changed.");
+							}
+							const target = {
+								file: resolveEquivalentPath(file),
+								session_id: sessionId,
+								cwd,
+								title: desktopTitle(manager.getSessionName() ?? "New session"),
+							};
+							const prompt = text.trim();
+							if (timing.kind === "cron") store.addCron(target, prompt, timing.cron);
+							else if (timing.kind === "event") store.addEvent(target, prompt, timing.event);
+							else store.add(target, prompt, timing.dueAt, timing.intervalMs);
+							publishWorkspace();
+							void refreshSession(file);
+						} else if (operation === "pause" || operation === "resume" || operation === "cancel") {
+							changeDesktopAutomation(scheduler, Number(action.value), operation);
+						} else {
+							throw new Error("Unknown automation action.");
+						}
+						await manager.flush();
+						binding.setAutomationResult(requestId, "");
+					} catch (error) {
+						binding.setAutomationResult(requestId, errorMessage(error));
+					}
+					return;
+				}
+				case "agent-mode":
+					agentMode.choose(action.value);
+					return;
 				case "stop":
 					binding.setStatus("Stopping…");
 					void session.abort({ reason: "user interrupt" }).catch(error => {
@@ -396,6 +1089,10 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 					return;
 				}
 				case "model": {
+					if (isDesktopModelHidden(session.settings, action.value)) {
+						binding.setStatus("This model is hidden from the picker. Show it in Settings → Models.");
+						return;
+					}
 					const model = modelRegistry
 						.getAvailable()
 						.find(candidate => formatModelStringWithRouting(candidate) === action.value);
@@ -416,9 +1113,130 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 					return;
 				}
 				case "send": {
-					const text = action.value.trim();
-					if (text.length === 0) return;
-					await session.prompt(text, { streamingBehavior: "steer" });
+					const activeId = manager.getSessionId();
+					let admitted = false;
+					const onPromptAdmitted = () => {
+						if (admitted) return;
+						admitted = true;
+						if (!closed && manager.getSessionId() === activeId) binding.setSendResult("");
+					};
+					const canSend = (): boolean => {
+						if (closed || desktopClosed.aborted || manager.getSessionId() !== activeId) return false;
+						if (session.isSessionTransitioning) throw new Error("Wait for the session change before sending.");
+						return true;
+					};
+					try {
+						const prepared = await prepareDesktopPrompt(action, session);
+						const { images, streamingBehavior } = prepared;
+						let text = prepared.text;
+						if (!canSend()) return;
+						const builtin = text.startsWith("/") ? desktopBuiltin(action.value.trim()) : undefined;
+						if (builtin) {
+							const output: string[] = [];
+							let reportTitle: string | undefined;
+							const result = await serializeWrite(async () => {
+								if (!canSend()) return true as const;
+								return executeDesktopBuiltin(builtin, text, {
+									session,
+									sessionManager: manager,
+									settings: session.settings,
+									cwd: manager.getCwd(),
+									signal: desktopClosed,
+									plan: agentMode,
+									openFork: () => {
+										if (!manager.isSessionOnDisk())
+											throw new Error("Send a prompt before forking this session.");
+										if (session.isStreaming)
+											throw new Error("Wait for this session to finish before forking.");
+										onPromptAdmitted();
+										binding.setPromptHistory({ prompts: transcript.promptHistory() });
+									},
+									askSideQuestion: question => sideQuestions.command(question),
+									output: message => {
+										output.push(message);
+									},
+									report: (title, message) => {
+										reportTitle = title;
+										output.push(message);
+									},
+									refreshCommands: () => pendingCompletion?.abort(),
+									reloadPlugins: async () => {
+										const registry = await resolveActiveProjectRegistryPath(manager.getCwd());
+										clearPluginRootsAndCaches(registry ? [registry] : undefined);
+										await session.refreshSkillsAndCommands();
+									},
+									notifySessionPinChanged: async () => {
+										await library.load();
+										publishWorkspace();
+									},
+									notifyConfigChanged: () => {
+										publishWorkspace();
+										publishContextUsage();
+									},
+								});
+							});
+							if (!canSend()) return;
+							if (result === true) onPromptAdmitted();
+							const message = sanitizeText(output.join("\n")).trim();
+							if (message) {
+								if (reportTitle || message.includes("\n")) {
+									const fence = markdownFenceFor(message);
+									void dialogs.present({
+										title: reportTitle ?? `/${builtin.command.name}`,
+										fields: [
+											{
+												id: "output",
+												kind: "markdown",
+												label: "",
+												options: [],
+												value: `${fence}text\n${message}\n${fence}`,
+												required: false,
+											},
+										],
+									});
+								} else {
+									binding.setStatus(message);
+								}
+							}
+							if (result === true) return;
+							text = result;
+						}
+						const skill = text.includes("/skill:")
+							? await buildSkillCommandPrompt(skillPromptContext, text, streamingBehavior, images)
+							: undefined;
+						if (!canSend()) return;
+						if (skill) {
+							const dispatched = await session.promptCustomMessage(skill.message, {
+								...skill.options,
+								onPromptAdmitted,
+							});
+							if (!dispatched) throw new Error("The skill prompt was not sent.");
+						} else {
+							if (text.startsWith("/skill:"))
+								throw new Error("That skill command is not available in this session.");
+							if (text.startsWith("/")) {
+								const commands = await loadSlashCommands({
+									cwd: manager.getCwd(),
+									extensionRoots: session.effectiveExtensionRoots,
+								});
+								if (!canSend()) return;
+								session.setSlashCommands(commands);
+							}
+							await session.prompt(text, {
+								images,
+								streamingBehavior,
+								onPromptAdmitted,
+								throwOnDrop: true,
+								userInitiated: true,
+							});
+						}
+						onPromptAdmitted();
+					} catch (error) {
+						if (!closed && manager.getSessionId() === activeId) {
+							if (admitted) binding.setStatus(`Send failed: ${errorMessage(error)}`);
+							else binding.setSendResult(errorMessage(error));
+						}
+					}
 					return;
 				}
 				default:
@@ -450,15 +1268,31 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 		applied: () => {},
 		persistentSettings: Settings.instance,
 	});
+	agentMode.restore();
+	session.setSessionBeforeSwitchReconciler(() => sideQuestions.close());
+	session.setSessionSwitchReconciler(async () => {
+		const id = manager.getSessionId();
+		if (sideQuestionSessionId !== id) {
+			sideQuestionSessionId = id;
+			binding.updateSideQuestions({ kind: "reset" });
+			await sideQuestions.close().catch(error => {
+				logger.warn("Desktop could not save side-question history", { error: errorMessage(error) });
+			});
+		}
+		agentMode.restore();
+	});
 	binding.setBusy(session.agent.state.isStreaming);
-	transcript.hydrate(session.agent.state.messages);
+	const { messages, messageEntryIds } = displayContext();
+	transcript.hydrate(messages, messageEntryIds);
 	publishWorkspace();
+	publishSchedule();
+	publishContextUsage(true);
 	void refreshBranch();
 	if (!parsedArgs.noSession) {
 		void loadHistory();
 		void refreshSession(manager.getSessionFile());
 	}
-	if (options.notices.length > 0) binding.setStatus(options.notices.join("\n"));
+	binding.setStatus(options.notices.join("\n"));
 	notifyDesktopReady();
 
 	try {
@@ -469,27 +1303,60 @@ export async function runDesktopMode(options: DesktopModeOptions): Promise<void>
 				reportSendError: (_action, error) => binding.setStatus(`Extension send failed: ${error.message}`),
 				reportRuntimeError: error => binding.setStatus(`Extension error (${error.event}): ${error.error}`),
 				wrapSessionChange: async change => {
-					const result = await change();
-					if (result.cancelled === false) syncSession();
-					return result;
+					extensionTransitions++;
+					try {
+						await pairing.stop("Pairing ended because you switched sessions.");
+						const result = await change();
+						if (result.cancelled === false) {
+							syncSession(true);
+							syncScheduler();
+						}
+						return result;
+					} finally {
+						extensionTransitions--;
+					}
 				},
 			});
 		}
+		ready = true;
 		runtimeReady.resolve();
 		if (desktopClosed.aborted) return;
+		syncScheduler();
 		options.startDeferredWork?.();
-		const canSubmitInitial = () => !switching && manager.getSessionId() === launchSessionId;
+		if (options.startDeferredWork) {
+			void modelRegistry.awaitInitialBackgroundRefresh(desktopClosed).then(() => {
+				if (closed || desktopClosed.aborted || session.isDisposed) return;
+				if (providers.length > 0) providers = readProviders();
+				publishWorkspace();
+			});
+		}
+		const canSubmitInitial = () => manager.getSessionId() === launchSessionId;
 		await submitInitialPrompts(session, options, transcript, canSubmitInitial);
 		await waitForDesktopClose();
 	} finally {
 		closed = true;
+		pendingCompletion?.abort();
+		providerLogin.cancel();
+		closeExtensionView();
+		terminal.close();
+		scheduler.stop();
+		unsubscribeSchedule();
 		runtimeReady.resolve();
 		setCfgApprovalHost(null);
+		session.setSessionBeforeSwitchReconciler(null);
+		session.setSessionSwitchReconciler(null);
 		desktopClosed.removeEventListener("abort", stopForClose);
 		unsubscribe();
 		unsubscribeName();
+		unsubscribeSettings();
 		transcript.close();
 		dialogs.shutdown();
+		await pairing.stop("The desktop session closed.").catch(error => {
+			logger.debug("Desktop pairing shutdown failed", { error: errorMessage(error) });
+		});
+		await sideQuestions.close().catch(error => {
+			logger.warn("Desktop could not save side-question history", { error: errorMessage(error) });
+		});
 		try {
 			await session.abort({ reason: "user interrupt" });
 		} catch (error) {

@@ -1,19 +1,22 @@
 /**
  * Parent half of `omp desktop`: resolve the launch directory, create the native
- * window on the Bun main thread, then spawn the in-process agent worker and run
- * the Rune loop until the window closes.
+ * window on the Bun main thread, then spawn the window coordinator worker and
+ * run the Rune loop until the window closes. The coordinator spawns one agent
+ * isolate per open chat.
  */
+import { getProjectDir } from "@oh-my-pi/pi-utils";
 import { getActiveProfile } from "@oh-my-pi/pi-utils/dirs";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import type { Args } from "../../cli/args";
 import { applyStartupCwd } from "../../cli/startup-cwd";
 import { DESKTOP_WORKER_ARG } from "../../cli/worker-selectors";
 import { createDesktopApp, resolveDesktopAddonPath } from "./binding";
+import type { DesktopWindowLaunch } from "./session-wire";
 
 const SHUTDOWN_TIMEOUT_MS = 15_000;
 
 /** Open the native workspace. Returns once the worker has stopped. */
-export async function launchDesktop(parsedArgs: Args, rawArgs: string[]): Promise<void> {
+export async function launchDesktop(parsedArgs: Args, rawArgs: string[], sessionLink?: string): Promise<void> {
 	if (process.platform !== "linux" || process.arch !== "x64") {
 		throw new Error("omp desktop currently supports Linux x64 only.");
 	}
@@ -26,9 +29,15 @@ export async function launchDesktop(parsedArgs: Args, rawArgs: string[]): Promis
 	parsedArgs.cwd = undefined;
 	parsedArgs.allowHome = true;
 	parsedArgs.mode = "desktop";
-
-	const token = crypto.randomUUID();
-	const app = createDesktopApp(token, addonPath);
+	const launch: DesktopWindowLaunch = {
+		token: crypto.randomUUID(),
+		addonPath,
+		cwd: getProjectDir(),
+		args: parsedArgs,
+		argv: rawArgs,
+		sessionLink,
+	};
+	const app = createDesktopApp(launch.token, addonPath);
 	const profile = getActiveProfile();
 	const options: Bun.WorkerOptions = { type: "module", argv: [DESKTOP_WORKER_ARG] };
 	if (profile) {
@@ -40,13 +49,7 @@ export async function launchDesktop(parsedArgs: Args, rawArgs: string[]): Promis
 		options.env = env;
 	}
 	const worker = new Worker(entry, options);
-	worker.postMessage({
-		type: "init",
-		token,
-		addonPath,
-		args: parsedArgs,
-		argv: rawArgs,
-	});
+	worker.postMessage({ type: "window", launch });
 
 	let workerError: Error | undefined;
 	worker.addEventListener("error", event => {

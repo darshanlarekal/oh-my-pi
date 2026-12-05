@@ -14,6 +14,7 @@ import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { sessionHelp as commandHelp } from "../cli/command-help";
 import { resolveSessionFileArg } from "../cli/session-arg";
 import { SessionMoveRefusedError } from "../session/session-manager";
+import { searchSavedSessions } from "../session/session-search";
 import { probeSessionLeases } from "../session/session-storage";
 import {
 	markSessionMoved,
@@ -23,7 +24,7 @@ import {
 	type UnpackMode,
 } from "../session/session-transfer";
 
-const ACTIONS = ["pack", "unpack", "moved", "lease"] as const;
+const ACTIONS = ["pack", "unpack", "moved", "lease", "list"] as const;
 type SessionAction = (typeof ACTIONS)[number];
 
 const USAGE: Record<SessionAction, string> = {
@@ -31,6 +32,7 @@ const USAGE: Record<SessionAction, string> = {
 	unpack: "omp session unpack <archive.tar> --cwd <dir>",
 	moved: "omp session moved <session> --to <label>",
 	lease: "omp session lease [--json] -- <session-id>...",
+	list: "omp session list --json [-- <query>]",
 };
 
 const UNPACK_NOTE: Record<UnpackMode, string> = {
@@ -63,12 +65,12 @@ export default class Session extends Command {
 
 	static args = {
 		action: Args.string({
-			description: "pack, unpack, moved, or lease",
+			description: "pack, unpack, moved, lease, or list",
 			required: true,
 			options: ACTIONS,
 		}),
 		source: Args.string({
-			description: "Session .jsonl path or id (pack, moved); archive path (unpack); session ids (lease)",
+			description: "Session path or id (pack, moved); archive (unpack); session ids (lease); search query (list)",
 			required: false,
 		}),
 		output: Args.string({
@@ -80,7 +82,7 @@ export default class Session extends Command {
 	static flags = {
 		cwd: Flags.string({ description: "Directory the session continues in on this machine (unpack)" }),
 		to: Flags.string({ description: "Where the session went, e.g. a machine name (moved)" }),
-		json: Flags.boolean({ description: "Print {held, unknown} session id lists as JSON (lease)" }),
+		json: Flags.boolean({ description: "Print session lease state or session search results as JSON" }),
 	};
 
 	static examples = [
@@ -88,6 +90,7 @@ export default class Session extends Command {
 		"# Unpack it on another machine; prints the session file path\n  omp session unpack /tmp/session.tar --cwd ~/src/project",
 		"# Mark the local copy stale; resuming it later forks it\n  omp session moved <file>.jsonl --to cloud",
 		"# List which of these sessions a running omp owns, without taking ownership (`--` keeps ids starting with `-` from parsing as options)\n  omp session lease --json -- <id> <id>",
+		"# Search saved sessions across projects\n  omp session list --json -- 'project title'",
 	];
 
 	async run(): Promise<void> {
@@ -104,7 +107,16 @@ export default class Session extends Command {
 			printSessionLeases(sessionIds, flags.json === true);
 			return;
 		}
-		if (flags.json) throw new CliUsageError(`--json only applies to lease. Usage: ${usage}`);
+		if (action === "list") {
+			if (!flags.json || flags.cwd !== undefined || flags.to !== undefined || argv.length > 2) {
+				throw new CliUsageError(`Usage: ${usage}`);
+			}
+			const query = argv[1] ?? "";
+			if (query.length > 512 || query.includes("\0")) throw new CliUsageError("Invalid session search query.");
+			process.stdout.write(`${JSON.stringify(await searchSavedSessions(query))}\n`);
+			return;
+		}
+		if (flags.json) throw new CliUsageError(`--json only applies to lease and list. Usage: ${usage}`);
 		if (argv.length > (action === "pack" ? 3 : 2)) {
 			throw new CliUsageError(`Unexpected argument "${argv.at(-1)}". Usage: ${usage}`);
 		}

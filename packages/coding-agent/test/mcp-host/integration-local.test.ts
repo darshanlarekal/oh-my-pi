@@ -9,9 +9,11 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import { connectToServer, disconnectServer } from "@oh-my-pi/pi-coding-agent/mcp/client";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
+import { MCP_EVENT_ACTIVE, MCP_EVENTS_STREAM } from "../../src/mcp/protocol";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { isAlive, waitFor } from "../fixtures/daemon-harness";
@@ -110,6 +112,58 @@ describe("MCP through the in-process host", () => {
 		for (const line of lines) pids.add(line.pid);
 		return lines;
 	}
+
+	it(
+		"routes concurrent stdio event streams to their own links and cancels only the one that left",
+		async () => {
+			const config = modernConfig();
+			const a = await connectToServer(MODERN, config, { cwd });
+			const b = await connectToServer(MODERN, config, { cwd });
+			function stream(connection: typeof a, name: string) {
+				const stop = new AbortController();
+				const active = Promise.withResolvers<void>();
+				const ids: unknown[] = [];
+				const end = connection.transport
+					.request(
+						MCP_EVENTS_STREAM,
+						{ name },
+						{
+							signal: stop.signal,
+							onStreamNotification(method, params) {
+								if (method === MCP_EVENT_ACTIVE) active.resolve();
+								if (method === "notifications/events/event") ids.push(params.eventId);
+							},
+						},
+					)
+					.catch(error => error);
+				return { stop, active: active.promise, ids, end };
+			}
+			try {
+				const one = stream(a, "alpha");
+				const two = stream(b, "beta");
+				await Promise.all([one.active, two.active]);
+				const emit = (name: string, eventId: string) => b.transport.request("fixture/emit", { name, eventId });
+				await emit("alpha", "for-a");
+				await emit("beta", "for-b");
+				await waitFor(() => one.ids.length && two.ids.length, "both stdio event deliveries");
+				expect(one.ids).toEqual(["for-a"]);
+				expect(two.ids).toEqual(["for-b"]);
+				one.stop.abort();
+				await one.end;
+				await waitFor(
+					async () => ((await emit("alpha", "after-cancel")) as { delivered: number }).delivered === 0,
+					"the first stream to cancel upstream",
+				);
+				await emit("beta", "still-running");
+				await waitFor(() => two.ids.includes("still-running"), "the second stream to stay active");
+				two.stop.abort();
+				await two.end;
+			} finally {
+				await Promise.allSettled([disconnectServer(a), disconnectServer(b)]);
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
 
 	it(
 		"two managers on one modern stdio config share a single server process, the second connecting from the catalog store",

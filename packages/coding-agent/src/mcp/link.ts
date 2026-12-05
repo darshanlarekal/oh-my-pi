@@ -26,7 +26,15 @@ import {
 	mcpIdentity,
 } from "./host/contract";
 import { routeProgressNotification, withProgressToken } from "./progress";
-import { MCP_SUBSCRIPTION_ACKNOWLEDGED, MCPErrorCode, subscriptionIdOf, withRequestMeta } from "./protocol";
+import {
+	isMcpEventStreamNotification,
+	MCP_EVENT_ACTIVE,
+	MCP_EVENTS_STREAM,
+	MCP_SUBSCRIPTION_ACKNOWLEDGED,
+	MCPErrorCode,
+	subscriptionIdOf,
+	withRequestMeta,
+} from "./protocol";
 import { isMCPTimeoutEnabled, type MCPRequestDeadline, resolveMCPRequestDeadline } from "./timeout";
 import {
 	type JsonRpcError,
@@ -78,7 +86,8 @@ interface PendingRequest {
 	resolve(value: unknown): void;
 	reject(error: Error): void;
 	onProgress?: MCPRequestOptions["onProgress"];
-	/** The host acknowledged this `subscriptions/listen`: it is a stream now and has no deadline. */
+	onStreamNotification?: MCPRequestOptions["onStreamNotification"];
+	/** The host or server acknowledged the stream. Its caller is now responsible for ending it. */
 	acknowledged?: () => void;
 }
 
@@ -601,6 +610,15 @@ export class HostLink implements MCPTransport {
 			}
 			return;
 		}
+		if (isMcpEventStreamNotification(method)) {
+			const id = subscriptionIdOf(params);
+			const pending = id === undefined ? undefined : this.#pending.get(id);
+			if (pending && isRecord(params)) {
+				if (method === MCP_EVENT_ACTIVE) pending.acknowledged?.();
+				pending.onStreamNotification?.(method, params);
+			}
+			return;
+		}
 		if (method === MCP_SUBSCRIPTION_ACKNOWLEDGED) {
 			const listen = subscriptionIdOf(params);
 			if (listen !== undefined) this.#pending.get(listen)?.acknowledged?.();
@@ -785,9 +803,9 @@ export class HostLink implements MCPTransport {
 						progressSink(progress);
 					}
 				: undefined,
-			// Until acknowledged a listen is a request like any other; afterwards it is a stream one side ends.
+			onStreamNotification: method === MCP_EVENTS_STREAM ? options?.onStreamNotification : undefined,
 			acknowledged:
-				method === LISTEN_METHOD
+				method === LISTEN_METHOD || method === MCP_EVENTS_STREAM
 					? () => {
 							clearTimeout(timer);
 							timer = undefined;

@@ -5,11 +5,15 @@ use rune_kit::Kit;
 use rune_theme_opencode::icons;
 
 use super::{
-	State, TITLEBAR_H, home,
+	State, TITLEBAR_H, commands, home,
 	style::{UI, UI_MED, avatar},
+	tabs,
 };
+use crate::DesktopSession;
 
+mod inbox;
 mod project;
+mod session_menu;
 mod sidebar;
 
 pub(super) const SIDE_W: f32 = 272.0;
@@ -38,10 +42,18 @@ pub(super) enum Overlay {
 #[derive(Default)]
 pub(super) struct Navigation {
 	pub(super) home: bool,
+	pub(super) sidebar_hidden: bool,
 	pub(super) overlay: Option<Overlay>,
 	pub(super) query: TextEdit,
 	pub(super) home_project: Option<String>,
 	pub(super) projects_expanded: bool,
+	pub(super) home_archived: bool,
+	pub(super) inbox_archived_open: bool,
+	pub(super) inbox_recent_limit: usize,
+	session_menu: Option<session_menu::Menu>,
+	rename: Option<session_menu::Rename>,
+	pending: Option<&'static str>,
+	action_error: String,
 	project_open: Option<project::ProjectOpen>,
 	project_path_input: TextEdit,
 	sidebar: sidebar::Projects,
@@ -51,6 +63,16 @@ impl Navigation {
 	pub(super) fn reveal_session(&mut self) {
 		self.home = false;
 		self.overlay = None;
+		self.session_menu = None;
+		self.rename = None;
+	}
+
+	pub(super) fn update_session_order(
+		&mut self,
+		previous: &[DesktopSession],
+		next: &[DesktopSession],
+	) {
+		self.sidebar.update_order(previous, next);
 	}
 
 	pub(super) fn project_dialog_active(&self) -> bool {
@@ -61,6 +83,8 @@ impl Navigation {
 		self.project_open = None;
 		self.home = true;
 		self.overlay = None;
+		self.session_menu = None;
+		self.rename = None;
 		self.sidebar.reveal(&path);
 		self.home_project = Some(path);
 		self.projects_expanded = false;
@@ -74,6 +98,14 @@ impl Navigation {
 			self.project_path_input.focused = true;
 		}
 	}
+
+	pub(super) fn session_action_active(&self) -> bool {
+		session_menu::session_action_active(self)
+	}
+
+	pub(super) fn finish_session_action(&mut self, message: &str) {
+		session_menu::finish(self, message);
+	}
 }
 
 pub(super) fn open_project(s: &mut State, tx: &mut Tx) {
@@ -85,7 +117,101 @@ pub(super) fn open_project_from(s: &mut State, tx: &mut Tx, trigger: &'static st
 }
 
 pub(super) fn transition_blocked(s: &State) -> bool {
-	s.switching || s.closing || s.dialog.is_some() || s.navigation.project_dialog_active()
+	switch_blocked(s) || s.composer_pending || s.dialog.is_some()
+}
+
+pub(super) fn switch_blocked(s: &State) -> bool {
+	s.switching || tab_selection_blocked(s)
+}
+
+pub(super) fn tab_selection_blocked(s: &State) -> bool {
+	(s.switching && !s.resume_cancelable)
+		|| s.closing
+		|| s.navigation.project_dialog_active()
+		|| s.navigation.session_action_active()
+}
+
+pub(super) fn switch_button(item: El, s: &State) -> El {
+	selection_button(item, s, false)
+}
+
+fn selection_button(item: El, s: &State, already_open: bool) -> El {
+	let blocked = if already_open {
+		tab_selection_blocked(s)
+	} else {
+		switch_blocked(s)
+	};
+	if blocked {
+		item.disabled(true).opacity(0.55)
+	} else {
+		item
+	}
+}
+
+pub(super) fn select_tab(s: &mut State, tx: &mut Tx, id: &str) {
+	if tab_selection_blocked(s) {
+		return;
+	}
+	if s.workspace.tab_id.as_deref() != Some(id) && !s.tabs.iter().any(|tab| tab.id == id) {
+		return;
+	}
+	s.select_tab(id);
+	tx.focus("composer", tx.by_keys());
+}
+
+pub(super) fn select_tab_index(s: &mut State, tx: &mut Tx, index: usize) {
+	let Some(id) = s.tabs.get(index).map(|tab| tab.id.clone()) else {
+		return;
+	};
+	select_tab(s, tx, &id);
+}
+
+/// The transcript header's menu trigger; the host renders it in the header.
+pub(super) fn session_actions(s: &State, kit: &Kit) -> El {
+	session_menu::actions(s, kit)
+}
+
+pub(super) fn active_session_archived(s: &State) -> Option<bool> {
+	if s.navigation.home || s.settings.is_some() {
+		return None;
+	}
+	s.workspace
+		.sessions
+		.iter()
+		.find(|session| session.id == s.workspace.active_session_id)
+		.map(|session| session.archived)
+}
+
+pub(super) fn toggle_archive(s: &mut State) -> bool {
+	if transition_blocked(s) {
+		return false;
+	}
+	let Some(archived) = active_session_archived(s) else {
+		return false;
+	};
+	let file = s.workspace.active_session_id.clone();
+	session_menu::file_archive(s, &file, !archived);
+	true
+}
+
+/// The host reports the worker's result for a session gesture. An empty
+/// message commits the pending rename; any other text is shown beside it (or
+/// as a dismissible notice for pin, archive, fork and export).
+pub(super) fn finish_session_action(navigation: &mut Navigation, message: &str) {
+	navigation.finish_session_action(message);
+}
+
+/// Home rows are siblings of this module; they open the same menu through here.
+pub(super) fn open_session_menu(
+	s: &mut State,
+	tx: &mut Tx,
+	file: &str,
+	title: &str,
+	anchor: String,
+	point: Option<(f32, f32)>,
+	focus_return: &str,
+) {
+	session_menu::open_for(s, tx, file, title, anchor, point, focus_return);
 }
 
 pub(super) fn transition_button(item: El, s: &State) -> El {
@@ -97,18 +223,20 @@ pub(super) fn transition_button(item: El, s: &State) -> El {
 }
 
 pub(super) fn search(s: &mut State, tx: &mut Tx) {
-	show_home(s);
-	tx.focus(home::SEARCH, true);
+	let source = s.content_focus();
+	commands::open_sessions(s, tx, source);
 }
 
-fn show_home(s: &mut State) {
+pub(super) fn show_home(s: &mut State) {
+	super::browser::hide(s);
+	s.dismiss_automations();
 	s.navigation.home = true;
 	s.navigation.overlay = None;
 	s.picker = None;
 }
 
 fn toggle_home(s: &mut State, tx: &mut Tx) {
-	if s.navigation.home {
+	if s.navigation.home && s.automations.is_none() {
 		s.navigation.reveal_session();
 		tx.focus("composer", tx.by_keys());
 	} else {
@@ -118,7 +246,7 @@ fn toggle_home(s: &mut State, tx: &mut Tx) {
 }
 
 pub(super) fn new_session(s: &mut State, tx: &mut Tx) {
-	if transition_blocked(s) {
+	if switch_blocked(s) {
 		return;
 	}
 	let project = if s.navigation.home {
@@ -135,8 +263,19 @@ pub(super) fn new_session(s: &mut State, tx: &mut Tx) {
 	tx.focus("composer", tx.by_keys());
 }
 
+/// Start a session directly in an existing folder; a checked-out group never
+/// nests another worktree under it.
+pub(super) fn new_session_in(s: &mut State, tx: &mut Tx, project: &str) {
+	if switch_blocked(s) {
+		return;
+	}
+	s.navigation.sidebar.reveal(project);
+	s.begin_new_session(project, Some(false));
+	tx.focus("composer", tx.by_keys());
+}
+
 pub(super) fn resume(s: &mut State, tx: &mut Tx, id: &str) {
-	if transition_blocked(s) {
+	if switch_blocked(s) {
 		return;
 	}
 	if let Some(session) = s.workspace.sessions.iter().find(|session| session.id == id) {
@@ -144,6 +283,16 @@ pub(super) fn resume(s: &mut State, tx: &mut Tx, id: &str) {
 	}
 	s.select_session(id);
 	tx.focus("composer", tx.by_keys());
+}
+
+pub(super) fn saved_session_by_id(s: &State, id: &str) -> Option<usize> {
+	if id.is_empty() {
+		return None;
+	}
+	s.workspace
+		.sessions
+		.iter()
+		.position(|session| session.session_id.eq_ignore_ascii_case(id))
 }
 
 pub(super) fn button(kit: &Kit, key: impl Into<String>) -> El {
@@ -260,15 +409,35 @@ pub(super) fn titlebar(
 				),
 		);
 	}
-	if side {
-		return bar.child(menu_trigger(s, kit));
+	if s.workspace.preferences.tab_layout != "top" {
+		let bar = bar
+			.child(menu_trigger(s, kit))
+			.child(sidebar_toggle(s, kit));
+		return if side {
+			bar
+		} else {
+			bar.child(
+				text(if s.navigation.home {
+					"Home"
+				} else {
+					session_label(s)
+				})
+				.font(UI_MED)
+				.color(kit.c.text_base)
+				.min_w(0.0)
+				.shrink()
+				.truncate(),
+			)
+		};
 	}
 	let strip_width =
 		(width - insets.leading - insets.trailing - 16.0 - 4.0 * ACTION_W - 8.0).max(0.0);
 	let cap = (((strip_width + TAB_GAP) / (TAB_MIN + TAB_GAP)).floor() as usize).clamp(1, MAX_TABS);
-	let shown = tabs(s, cap).count();
+	let tabs = strip_tabs(s);
+	let (visible, hidden) = visible_tabs(&tabs, cap);
+	let slots = visible.len() + usize::from(hidden > 0);
 	let tab_width =
-		((strip_width - TAB_GAP * shown.saturating_sub(1) as f32) / shown.max(1) as f32).min(TAB_MAX);
+		((strip_width - TAB_GAP * slots.saturating_sub(1) as f32) / slots.max(1) as f32).min(TAB_MAX);
 	bar.child(menu_trigger(s, kit))
 		.child(
 			current(icon_button(kit, "home", "Home", &HOME_ICON), s.navigation.home, kit)
@@ -288,12 +457,41 @@ pub(super) fn titlebar(
 				.gap(TAB_GAP)
 				.center_y()
 				.clip_soft(0.0)
-				.children(tabs(s, cap).map(|tab| tab_view(s, kit, tab).w(tab_width))),
+				.children(
+					visible
+						.into_iter()
+						.map(|index| tab_view(s, kit, &tabs[index]).w(tab_width)),
+				)
+				.children((hidden > 0).then(|| overflow_button(s, kit, hidden))),
 		)
-		.child(transition_button(
+		.child(switch_button(
 			icon_button(kit, "new-session", "New session", &icons::PLUS).on_press_tx(new_session),
 			s,
 		))
+}
+
+fn sidebar_toggle(s: &State, kit: &Kit) -> El {
+	const TOGGLE: &str = "sidebar-toggle";
+	let hidden = s.navigation.sidebar_hidden;
+	let label = if hidden {
+		"Show sidebar"
+	} else {
+		"Hide sidebar"
+	};
+	let glyph = if hidden {
+		&icons::SIDEBAR
+	} else {
+		&icons::SIDEBAR_ACTIVE
+	};
+	transition_button(
+		icon_button(kit, TOGGLE, label, glyph)
+			.expanded(!hidden)
+			.on_press_tx(|s: &mut State, tx| {
+				s.navigation.sidebar_hidden = !s.navigation.sidebar_hidden;
+				tx.focus_when_shown(TOGGLE, tx.by_keys());
+			}),
+		s,
+	)
 }
 
 pub(super) fn sidebar(s: &State, kit: &Kit, insets: ChromeInsets, top_bar: bool) -> El {
@@ -313,11 +511,17 @@ pub(super) fn sidebar(s: &State, kit: &Kit, insets: ChromeInsets, top_bar: bool)
 				.pl((insets.leading + 8.0 - 11.0).max(6.0))
 				.window_drag()
 				.child(menu_trigger(s, kit))
+				.child(spacer())
+				.child(sidebar_toggle(s, kit))
 		}))
-		.child(sidebar::items(s, kit, false))
+		.child(if s.workspace.preferences.tab_layout == "inbox" {
+			inbox::items(s, kit, false)
+		} else {
+			sidebar::items(s, kit, false)
+		})
 }
 
-fn action(kit: &Kit, key: &str, label: &'static str, glyph: &'static Icon) -> El {
+fn action(kit: &Kit, key: impl Into<String>, label: &'static str, glyph: &'static Icon) -> El {
 	button(kit, key)
 		.h(28.0)
 		.w_full()
@@ -328,60 +532,151 @@ fn action(kit: &Kit, key: &str, label: &'static str, glyph: &'static Icon) -> El
 		.child(text(label).font(UI).color(kit.c.text_muted))
 }
 
-struct Tab<'a> {
+/// One entry in the top strip. Live coordinator tabs come first; closed saved
+/// sessions from the current project keep their previous quick-pick role, and
+/// the selected chat is always represented exactly once.
+struct StripTab<'a> {
 	id:           &'a str,
-	label:        &'a str,
+	session_file: &'a str,
+	title:        &'a str,
 	project_path: &'a str,
+	open:         bool,
+	selected:     bool,
+	status:       Option<tabs::Status>,
+	draft:        bool,
 }
 
-fn tabs(s: &State, max: usize) -> impl Iterator<Item = Tab<'_>> {
-	let id = s.workspace.active_session_id.as_str();
+fn strip_tabs(s: &State) -> Vec<StripTab<'_>> {
+	let mut rows = Vec::with_capacity(s.tabs.len().min(MAX_TABS) + 1);
+	for tab in &s.tabs {
+		let selected = !s.navigation.home && tabs::is_current(s, tab);
+		rows.push(StripTab {
+			id: &tab.id,
+			session_file: &tab.session_file,
+			title: tabs::title(s, tab),
+			project_path: &tab.project_path,
+			open: true,
+			selected,
+			status: tabs::status(s, tab),
+			draft: selected && s.is_draft(),
+		});
+	}
+	let active = s.workspace.active_session_id.as_str();
 	let root = s.workspace.project_path.as_str();
-	let recent = s.workspace.sessions.iter().filter(move |session| {
-		(!root.is_empty() && session.project_path == root) || session.id == id
-	});
-	let separate = id.is_empty() || !recent.clone().take(max).any(|session| session.id == id);
-	recent
-		.take(max - usize::from(separate))
-		.map(move |session| Tab {
-			id:           &session.id,
-			label:        if session.id == id {
+	for session in &s.workspace.sessions {
+		if session.archived && session.id != active {
+			continue;
+		}
+		if !root.is_empty() && session.project_path != root && session.id != active {
+			continue;
+		}
+		if s
+			.tabs
+			.iter()
+			.any(|tab| !tab.session_file.is_empty() && tab.session_file == session.id)
+		{
+			continue;
+		}
+		let selected = !s.navigation.home && session.id == active;
+		rows.push(StripTab {
+			id: &session.id,
+			session_file: &session.id,
+			title: if selected {
 				session_label(s)
 			} else {
 				&session.label
 			},
 			project_path: &session.project_path,
-		})
-		.chain(separate.then(|| Tab { id, label: session_label(s), project_path: root }))
+			open: false,
+			selected,
+			status: local_status(s, selected),
+			draft: selected && s.is_draft(),
+		});
+	}
+	let current_tab = s.workspace.tab_id.as_deref();
+	let represented = rows.iter().any(|row| {
+		if row.open {
+			Some(row.id) == current_tab
+		} else if active.is_empty() {
+			row.id.is_empty()
+		} else {
+			row.id == active
+		}
+	});
+	if !represented {
+		let selected = !s.navigation.home;
+		rows.push(StripTab {
+			id: active,
+			session_file: "",
+			title: session_label(s),
+			project_path: root,
+			open: false,
+			selected,
+			status: local_status(s, selected),
+			draft: selected && s.is_draft(),
+		});
+	}
+	rows
 }
 
-fn tab_view(s: &State, kit: &Kit, tab: Tab<'_>) -> El {
-	let active = tab.id == s.workspace.active_session_id;
-	let selected = !s.navigation.home && active;
+fn local_status(s: &State, selected: bool) -> Option<tabs::Status> {
+	if !selected {
+		None
+	} else if s.dialog.is_some() {
+		Some(tabs::Status::NeedsInput)
+	} else if s.busy {
+		Some(tabs::Status::Running)
+	} else {
+		None
+	}
+}
+
+/// Fit the strip, but never drop the selected chat. `hidden` counts rows the
+/// overflow control still reaches.
+fn visible_tabs(rows: &[StripTab<'_>], cap: usize) -> (Vec<usize>, usize) {
+	let cap = cap.clamp(1, MAX_TABS);
+	if rows.len() <= cap {
+		return ((0..rows.len()).collect(), 0);
+	}
+	let hidden = rows.len() - cap;
+	match rows.iter().position(|row| row.selected) {
+		Some(selected) if selected >= cap => ((0..cap - 1).chain([selected]).collect(), hidden),
+		_ => ((0..cap).collect(), hidden),
+	}
+}
+
+fn tab_view(s: &State, kit: &Kit, tab: &StripTab<'_>) -> El {
 	let project = project_label(s, tab.project_path);
-	let mark = if active && s.is_draft() {
+	let status = tab.status;
+	let label = match status {
+		Some(status) => format!("{}, {project}, {}", tab.title, status.label()),
+		None => format!("{}, {project}", tab.title),
+	};
+	let mut help = format!("{}\n{project}", tab.title);
+	if let Some(status) = status {
+		help.push('\n');
+		help.push_str(status.label());
+	}
+	let mark = if tab.draft {
 		icon(&icons::PENCIL_LINE, 16.0)
 			.color(kit.c.icon_muted)
 			.a11y_hidden()
 	} else {
 		avatar(kit, project)
 	};
-	let item = button(kit, format!("tab:{}", tab.id))
+	let key = format!("tab:{}", tab.id);
+	let mut item = button(kit, key.clone())
 		.h(28.0)
 		.min_w(0.0)
-		.px(8.0)
+		.px(6.0)
 		.gap(6.0)
-		.label(format!("{}, {project}", tab.label))
-		.help(if tab.project_path.is_empty() {
-			tab.label.to_owned()
-		} else {
-			format!("{}\n{}", tab.label, tab.project_path)
-		})
+		.label(label)
+		.help(help)
 		.child(mark)
 		.child(
-			text(tab.label)
-				.font(if selected { UI_MED } else { UI })
-				.color(if selected {
+			text(tab.title)
+				.font(if tab.selected { UI_MED } else { UI })
+				.color(if tab.selected {
 					kit.c.text_base
 				} else {
 					kit.c.text_muted
@@ -390,13 +685,88 @@ fn tab_view(s: &State, kit: &Kit, tab: Tab<'_>) -> El {
 				.shrink()
 				.truncate()
 				.a11y_hidden(),
-		);
+		)
+		.children(status.map(|status| {
+			icon(status.icon(), 13.0)
+				.color(kit.c.icon_muted)
+				.help(status.label())
+				.a11y_hidden()
+		}));
 	let id = tab.id.to_owned();
-	transition_button(current(item, selected, kit), s)
-		.on_press_tx(move |s: &mut State, tx| resume(s, tx, &id))
+	let press_open = tab.open;
+	let menu_file = tab.session_file.to_owned();
+	let menu_title = tab.title.to_owned();
+	let menu_key = key.clone();
+	item = item.on_press_tx(move |s: &mut State, tx| {
+		if press_open {
+			select_tab(s, tx, &id);
+		} else {
+			resume(s, tx, &id);
+		}
+	});
+	if !menu_file.is_empty() {
+		item = item.on_secondary_press(move |s: &mut State, press, tx| {
+			session_menu::open_for(
+				s,
+				tx,
+				&menu_file,
+				&menu_title,
+				menu_key.clone(),
+				Some((press.x, press.y)),
+				&menu_key,
+			);
+		});
+	}
+	let mut slot = row().h(28.0).w_full().center_y().gap(2.0).child(
+		selection_button(current(item, tab.selected, kit), s, tab.open)
+			.grow(1.0)
+			.min_w(0.0),
+	);
+	if tab.open && tabs::can_close_id(s, tab.id) {
+		let id = tab.id.to_owned();
+		let title = tab.title.to_owned();
+		slot = slot.child(switch_button(
+			button(kit, format!("tab-close:{}", tab.id))
+				.size(22.0, 28.0)
+				.center()
+				.label(format!("Close chat, {title}"))
+				.help("Close chat")
+				.child(
+					icon(&icons::CLOSE, 12.0)
+						.color(kit.c.icon_muted)
+						.a11y_hidden(),
+				)
+				.on_press_tx(move |s: &mut State, _| tabs::close(s, &id)),
+			s,
+		));
+	}
+	slot
 }
 
-fn session_label(s: &State) -> &str {
+fn overflow_button(s: &State, kit: &Kit, hidden: usize) -> El {
+	let label = format!("More chats, {hidden} hidden");
+	switch_button(
+		button(kit, "top-tabs-overflow")
+			.size(ACTION_W, 28.0)
+			.center()
+			.label(label.clone())
+			.help(label)
+			.has_popup(HasPopup::Dialog)
+			.controls(DRAWER)
+			.child(
+				icon(&icons::OUTLINE_DOTS, 16.0)
+					.color(kit.c.icon_muted)
+					.a11y_hidden(),
+			)
+			.on_press_tx(|s: &mut State, tx| {
+				s.navigation.overlay = Some(Overlay::Drawer);
+				tx.focus("drawer-close", tx.by_keys());
+			}),
+		s,
+	)
+}
+
+pub(super) fn session_label(s: &State) -> &str {
 	if s.is_draft() || s.workspace.title.trim().is_empty() {
 		"Session"
 	} else {
@@ -440,10 +810,27 @@ pub(super) fn overlay(s: &State, kit: &Kit, insets: ChromeInsets, narrow: bool) 
 	if let Some(dialog) = project::overlay(s, kit) {
 		return Some(dialog);
 	}
-	match s.navigation.overlay? {
-		Overlay::Menu => Some(menu(s, kit, insets, narrow)),
-		Overlay::Drawer => Some(drawer(s, kit, insets, narrow)),
+	if let Some(action) = session_menu::modal(s, kit) {
+		return Some(action);
 	}
+	if let Some(overlay) = s.navigation.overlay {
+		return Some(match overlay {
+			Overlay::Menu => menu(s, kit, insets, narrow),
+			Overlay::Drawer => drawer(s, kit, insets, narrow),
+		});
+	}
+	session_menu::notice_overlay(s, kit)
+}
+
+/// The sessions drawer is navigation, not a session-management modal, so it
+/// still mounts above a docked question. Other overlays stay out of that path.
+pub(super) fn drawer_overlay(
+	s: &State,
+	kit: &Kit,
+	insets: ChromeInsets,
+	narrow: bool,
+) -> Option<El> {
+	matches!(s.navigation.overlay, Some(Overlay::Drawer)).then(|| drawer(s, kit, insets, narrow))
 }
 
 fn dismiss(s: &mut State, tx: &mut Tx, trigger: &'static str) {
@@ -507,6 +894,14 @@ fn menu(s: &State, kit: &Kit, insets: ChromeInsets, narrow: bool) -> El {
 				.role("menuitem")
 				.on_press_tx(move |s: &mut State, tx| s.open_settings_from(trigger, tx)),
 		)
+		.child(
+			action(kit, "menu-automations", "Automations", &icons::OUTLINE_ROTATE_CLOCKWISE)
+				.role("menuitem")
+				.on_press_tx(move |s: &mut State, tx| {
+					dismiss(s, tx, trigger);
+					super::automations::open(s, tx, trigger);
+				}),
+		)
 		.child(el().h(1.0).w_full().my(3.0).fill(kit.c.border_muted))
 		.child(choose("top", "layout-top", "Top tabs"))
 		.child(choose("side", "layout-side", "Side tabs"))
@@ -548,7 +943,11 @@ fn drawer(s: &State, kit: &Kit, insets: ChromeInsets, narrow: bool) -> El {
 						.on_press_tx(move |s: &mut State, tx| dismiss(s, tx, trigger)),
 				),
 		)
-		.child(sidebar::items(s, kit, true))
+		.child(if s.workspace.preferences.tab_layout == "inbox" {
+			inbox::items(s, kit, true)
+		} else {
+			sidebar::items(s, kit, true)
+		})
 		.child(action(kit, "drawer-quit", "Close window", &icons::CLOSE).on_press_tx(
 			move |s: &mut State, tx| {
 				dismiss(s, tx, trigger);

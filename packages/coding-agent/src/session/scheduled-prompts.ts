@@ -30,6 +30,8 @@ export interface ScheduledPrompt {
 	/** Epoch ms the prompt is sent at. */
 	readonly dueAt: number;
 	readonly createdAt: number;
+	/** Paused by the Automations dashboard: kept in the journal, never sent, never blocks others. */
+	readonly paused?: boolean;
 }
 
 /** Payload of a {@link SCHEDULED_PROMPTS_CUSTOM_TYPE} entry. */
@@ -75,12 +77,15 @@ function isScheduledPrompt(value: unknown): value is ScheduledPrompt {
 		Number.isSafeInteger(prompt.id) &&
 		typeof prompt.text === "string" &&
 		Number.isFinite(prompt.dueAt) &&
-		Number.isFinite(prompt.createdAt)
+		Number.isFinite(prompt.createdAt) &&
+		(prompt.paused === undefined || typeof prompt.paused === "boolean")
 	);
 }
 
 /** The newest scheduled-prompt snapshot among `entries`; malformed prompts are dropped. */
-export function readScheduledPrompts(entries: readonly SessionEntry[]): ScheduledPromptsEntryData {
+export function readScheduledPrompts(
+	entries: readonly { readonly type: string; readonly customType?: string; readonly data?: unknown }[],
+): ScheduledPromptsEntryData {
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
 		if (entry.type !== "custom" || entry.customType !== SCHEDULED_PROMPTS_CUSTOM_TYPE) continue;
@@ -169,6 +174,26 @@ export class PromptScheduler {
 		return count;
 	}
 
+	/** Pause prompt `id`; false when no pending prompt has it. Pausing an already paused prompt is a no-op success. */
+	pause(id: number): boolean {
+		return this.#setPaused(id, true);
+	}
+
+	/** Resume prompt `id`; false when no pending prompt has it. */
+	resume(id: number): boolean {
+		return this.#setPaused(id, false);
+	}
+
+	#setPaused(id: number, paused: boolean): boolean {
+		const prompt = this.#prompts.find(candidate => candidate.id === id);
+		if (!prompt) return false;
+		if ((prompt.paused === true) === paused) return true;
+		this.#retryAt = 0;
+		this.#prompts = this.#prompts.map(candidate => (candidate.id === id ? { ...candidate, paused } : candidate));
+		this.#persist();
+		return true;
+	}
+
 	/** Called after every change to the pending list; returns the unsubscribe. */
 	subscribe(listener: () => void): () => void {
 		this.#listeners.add(listener);
@@ -188,7 +213,7 @@ export class PromptScheduler {
 	#arm(): void {
 		this.#cancelTimer?.();
 		this.#cancelTimer = undefined;
-		const next = this.#prompts[0];
+		const next = this.#prompts.find(prompt => prompt.paused !== true);
 		if (!this.#started || this.#firing || !next) return;
 		const now = this.#clock.now();
 		const delay = Math.min(MAX_TIMER_MS, Math.max(0, next.dueAt - now, this.#retryAt - now));
@@ -202,21 +227,18 @@ export class PromptScheduler {
 		const generation = this.#generation;
 		try {
 			for (;;) {
-				const due = this.#prompts[0];
+				const due = this.#prompts.find(prompt => prompt.paused !== true);
 				if (!due || due.dueAt > this.#clock.now()) break;
 				const delivery = await this.#host.deliver(due);
 				if (generation !== this.#generation) return;
 				if (delivery === "busy") {
+					if (!this.#prompts.some(prompt => prompt.id === due.id && prompt.paused !== true)) continue;
 					this.#retryAt = this.#clock.now() + BUSY_RETRY_MS;
 					break;
 				}
 				this.#retryAt = 0;
-				// Cancelled while the session took it: the session already has it either way.
-				if (this.#prompts.includes(due)) {
-					this.#prompts = this.#prompts.filter(prompt => prompt !== due);
-					this.#host.persist({ nextId: this.#nextId, prompts: this.#prompts });
-					for (const listener of this.#listeners) listener();
-				}
+				// Admission wins a concurrent pause. A delivered prompt must not run again on resume.
+				this.cancel(due.id);
 			}
 		} finally {
 			this.#firing = false;
@@ -250,6 +272,13 @@ export function parseScheduleCommand(args: string): ScheduleCommand {
 const DURATION = /^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/i;
 const CLOCK = /^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/i;
 
+export function parseScheduleDuration(token: string): number | undefined {
+	const duration = token && DURATION.exec(token);
+	if (!duration) return undefined;
+	const [, d, h, m, s] = duration;
+	return Number(d ?? 0) * 86_400_000 + Number(h ?? 0) * 3_600_000 + Number(m ?? 0) * 60_000 + Number(s ?? 0) * 1_000;
+}
+
 /** Why a `when` cannot be resolved, worded for the user. */
 export type ScheduleWhenError =
 	| { readonly kind: "invalid"; readonly message: string }
@@ -278,13 +307,12 @@ export async function resolveScheduleWhen(
 		}
 		return { dueAt: at + RESET_GRACE_MS };
 	}
-	const duration = DURATION.exec(token);
-	if (duration && token.length > 0) {
-		const [, d, h, m, s] = duration;
-		const ms =
-			Number(d ?? 0) * 86_400_000 + Number(h ?? 0) * 3_600_000 + Number(m ?? 0) * 60_000 + Number(s ?? 0) * 1_000;
-		if (ms > 0) return { dueAt: nowMs + ms };
-		return { kind: "invalid", message: "A duration must be longer than zero." };
+	const duration = parseScheduleDuration(token);
+	if (duration !== undefined) {
+		if (duration === 0) return { kind: "invalid", message: "A duration must be longer than zero." };
+		const dueAt = nowMs + duration;
+		if (dueAt <= 8.64e15) return { dueAt };
+		return { kind: "invalid", message: "That duration is too long." };
 	}
 	const clock = CLOCK.exec(token);
 	// A bare number is neither a duration nor a time: `/schedule 5 …` is ambiguous.
@@ -360,8 +388,11 @@ function clockLabel(dueAt: number, nowMs: number): string {
 
 /** One status-line row for the pending prompts, or undefined when there are none. */
 export function formatScheduledStatus(prompts: readonly ScheduledPrompt[], nowMs: number): string | undefined {
-	const next = prompts[0];
-	if (!next) return undefined;
+	const next = prompts.find(prompt => prompt.paused !== true);
+	if (!next) {
+		if (prompts.length === 0) return undefined;
+		return prompts.length === 1 ? "scheduled prompt paused" : `${prompts.length} scheduled prompts paused`;
+	}
 	const remaining = next.dueAt - nowMs;
 	const when = remaining > 0 ? `${clockLabel(next.dueAt, nowMs)} (in ${countdown(remaining)})` : "sending";
 	return prompts.length === 1 ? `scheduled ${when}` : `${prompts.length} scheduled · next ${when}`;
@@ -369,7 +400,7 @@ export function formatScheduledStatus(prompts: readonly ScheduledPrompt[], nowMs
 
 /** Delay until {@link formatScheduledStatus} reads differently. */
 export function scheduledStatusRefreshMs(prompts: readonly ScheduledPrompt[], nowMs: number): number | undefined {
-	const next = prompts[0];
+	const next = prompts.find(prompt => prompt.paused !== true);
 	if (!next) return undefined;
 	const remaining = next.dueAt - nowMs;
 	if (remaining <= 0) return undefined;
@@ -384,7 +415,12 @@ export function formatScheduledList(prompts: readonly ScheduledPrompt[], nowMs: 
 	}
 	const rows = prompts.map(prompt => {
 		const remaining = prompt.dueAt - nowMs;
-		const when = remaining > 0 ? `${clockLabel(prompt.dueAt, nowMs)} (in ${countdown(remaining)})` : "sending";
+		const when =
+			prompt.paused === true
+				? "paused"
+				: remaining > 0
+					? `${clockLabel(prompt.dueAt, nowMs)} (in ${countdown(remaining)})`
+					: "sending";
 		const preview = truncateToWidth(singleLine(sanitizeText(prompt.text)).trim(), TRUNCATE_LENGTHS.CONTENT);
 		return `#${prompt.id}  ${when}  ${preview}`;
 	});

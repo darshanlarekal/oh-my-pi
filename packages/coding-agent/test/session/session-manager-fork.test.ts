@@ -17,8 +17,9 @@ import {
 	type SessionMessageEntry,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { ForkEntryTargetError, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { isTaskToolDetails, type TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { getTerminalId } from "@oh-my-pi/pi-coding-agent/utils/ttyid";
 import { getAgentDir, getTerminalSessionsDir, removeWithRetries, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
@@ -70,19 +71,30 @@ const toolResult = (toolCallId: string, toolName: string, text: string, details?
 });
 
 /** Write a session `<root>/sessions/<name>` whose header is `id` and cwd is `<root>/project`. */
-async function writeSource(root: string, id: string, entries: readonly Json[], name = "source.jsonl") {
+async function writeSource(
+	root: string,
+	id: string,
+	entries: readonly Json[],
+	name = "source.jsonl",
+	header: Partial<SessionHeader> = {},
+) {
 	const cwd = path.join(root, "project");
 	const sessionDir = path.join(root, "sessions");
 	const sourceFile = path.join(sessionDir, name);
-	const header = { type: "session", version: CURRENT_SESSION_VERSION, id, timestamp, cwd };
-	await Bun.write(sourceFile, `${[header, ...entries].map(line => JSON.stringify(line)).join("\n")}\n`);
+	const headerLine = { type: "session", version: CURRENT_SESSION_VERSION, id, timestamp, cwd, ...header };
+	await Bun.write(sourceFile, `${[headerLine, ...entries].map(line => JSON.stringify(line)).join("\n")}\n`);
 	return { root, cwd, sessionDir, sourceFile };
 }
 
 async function fork(
 	source: { root: string; cwd: string; sourceFile: string },
 	dirName: string,
-	options: { copyArtifacts?: boolean; resetInheritedCost?: boolean; repairInterruptedTail?: boolean } = {},
+	options: {
+		copyArtifacts?: boolean;
+		resetInheritedCost?: boolean;
+		repairInterruptedTail?: boolean;
+		throughEntryId?: string;
+	} = {},
 	sourceFile = source.sourceFile,
 ) {
 	const manager = await SessionManager.forkFrom(sourceFile, source.cwd, path.join(source.root, dirName), undefined, {
@@ -501,5 +513,190 @@ describe("SessionManager.forkFrom", () => {
 		expect(history.filter(entry => entry.type === "message")).toHaveLength(2);
 		expect(collectPendingToolCalls(history)).toEqual([]);
 		expect(hasSyntheticResult(history)).toBe(false);
+	});
+
+	it("forks through a selected active-branch prompt without later replies or sibling branches", async () => {
+		using tempDir = TempDir.createSync("@omp-session-fork-through-");
+		const source = await writeSource(tempDir.path(), "through-source", [
+			message("u1", null, user("one")),
+			message("a1", "u1", assistant([{ type: "text", text: "reply one" }], "stop")),
+			message("u2", "a1", user("two")),
+			message("a2", "u2", assistant([{ type: "text", text: "reply two" }], "stop")),
+			message("u3", "a1", user("three")),
+			message("a3", "u3", assistant([{ type: "text", text: "reply three" }], "stop")),
+		]);
+		const sourceText = await Bun.file(source.sourceFile).text();
+
+		const cut = await fork(source, "cut", { throughEntryId: "u3" });
+		expect((await loadHistory(cut.file)).map(entry => entry.id)).toEqual(["u1", "a1", "u3"]);
+		expect(cut.manager.getBranch().map(entry => entry.id)).toEqual(["u1", "a1", "u3"]);
+		expect((await headerOf(cut.file))?.parentSession).toBe("through-source");
+		expect((await headerOf(cut.file))?.id).not.toBe("through-source");
+
+		// Without a selected prompt the whole tree is still copied, siblings included.
+		const whole = await fork(source, "whole");
+		expect((await loadHistory(whole.file)).map(entry => entry.id)).toEqual(["u1", "a1", "u2", "a2", "u3", "a3"]);
+
+		const beforeRejections = (await Array.fromAsync(new Bun.Glob("**/*.jsonl").scan(source.root))).sort((a, b) =>
+			a.localeCompare(b),
+		);
+		const offBranch = await fork(source, "off-branch", { throughEntryId: "u2" }).catch(error => error);
+		expect(offBranch).toBeInstanceOf(ForkEntryTargetError);
+		expect((offBranch as ForkEntryTargetError).reason).toBe("off-branch");
+		const notPrompt = await fork(source, "assistant", { throughEntryId: "a3" }).catch(error => error);
+		expect(notPrompt).toBeInstanceOf(ForkEntryTargetError);
+		expect((notPrompt as ForkEntryTargetError).reason).toBe("not-user-prompt");
+		const missing = await fork(source, "absent", { throughEntryId: "no-such-entry" }).catch(error => error);
+		expect(missing).toBeInstanceOf(ForkEntryTargetError);
+		expect((missing as ForkEntryTargetError).reason).toBe("missing");
+		// A rejected point never degrades into a full fork, and the source file is never written.
+		expect(
+			(await Array.fromAsync(new Bun.Glob("**/*.jsonl").scan(source.root))).sort((a, b) => a.localeCompare(b)),
+		).toEqual(beforeRejections);
+		expect(await Bun.file(source.sourceFile).text()).toBe(sourceText);
+
+		await Promise.all([cut.manager.close(), whole.manager.close()]);
+	});
+
+	it("carries labels, artifacts, and inherited metadata for the kept prompt path only", async () => {
+		using tempDir = TempDir.createSync("@omp-session-fork-through-labels-");
+		const source = await writeSource(
+			tempDir.path(),
+			"through-labels",
+			[
+				message("u1", null, user("one")),
+				message("a1", "u1", assistant([{ type: "text", text: "reply one" }], "stop")),
+				message("u2", "a1", user("two")),
+				message("a2", "u2", assistant([{ type: "text", text: "reply two" }], "stop")),
+				{ type: "label", id: "l-kept", parentId: "a2", timestamp, targetId: "a1", label: "kept" },
+				{ type: "label", id: "l-later", parentId: "l-kept", timestamp, targetId: "a2", label: "reply two" },
+				message("u3", "l-later", user("three")),
+				message("a3", "u3", assistant([{ type: "text", text: "reply three" }], "stop")),
+			],
+			"through-labels.jsonl",
+			{ inheritedThroughEntryId: "a2" },
+		);
+		const sourceArtifacts = source.sourceFile.slice(0, -".jsonl".length);
+		await Bun.write(path.join(sourceArtifacts, "kept.log"), "output");
+		const sourceText = await Bun.file(source.sourceFile).text();
+
+		const early = await fork(source, "early", { throughEntryId: "u2" });
+		const earlyHistory = await loadHistory(early.file);
+		expect(earlyHistory.filter(entry => entry.type !== "label").map(entry => entry.id)).toEqual(["u1", "a1", "u2"]);
+		expect(earlyHistory.filter(entry => entry.type === "label").map(entry => [entry.targetId, entry.label])).toEqual([
+			["a1", "kept"],
+		]);
+		// The source marker sits past the cut, so the fork's inherited prefix ends at its last kept entry.
+		expect((await headerOf(early.file))?.inheritedThroughEntryId).toBe("u2");
+		expect(await Bun.file(path.join(early.artifactsDir, "kept.log")).text()).toBe("output");
+		expect(await Bun.file(source.sourceFile).text()).toBe(sourceText);
+
+		// A label entry on the active path is re-created only for targets the fork keeps.
+		const late = await fork(source, "late", { throughEntryId: "u3" });
+		const lateHistory = await loadHistory(late.file);
+		expect(lateHistory.filter(entry => entry.type !== "label").map(entry => entry.id)).toEqual([
+			"u1",
+			"a1",
+			"u2",
+			"a2",
+			"u3",
+		]);
+		expect(lateHistory.filter(entry => entry.type === "label").map(entry => [entry.targetId, entry.label])).toEqual([
+			["a1", "kept"],
+			["a2", "reply two"],
+		]);
+		// Dropping a label entry from the kept path must splice the chain, not orphan later prompts.
+		expect(
+			late.manager
+				.getBranch()
+				.filter(entry => entry.type !== "label")
+				.map(entry => entry.id),
+		).toEqual(["u1", "a1", "u2", "a2", "u3"]);
+		expect((await headerOf(late.file))?.inheritedThroughEntryId).toBe("a2");
+
+		const reset = await fork(source, "reset", { throughEntryId: "u1", resetInheritedCost: true });
+		expect((await headerOf(reset.file))?.inheritedThroughEntryId).toBe("u1");
+		expect((await loadHistory(reset.file)).map(entry => entry.id)).toEqual(["u1"]);
+		expect(await Bun.file(source.sourceFile).text()).toBe(sourceText);
+
+		await Promise.all([early.manager.close(), late.manager.close(), reset.manager.close()]);
+	});
+
+	it("keeps a prompt cut exact instead of repairing a pending call from before it", async () => {
+		using tempDir = TempDir.createSync("@omp-session-fork-through-pending-");
+		const source = await writeSource(tempDir.path(), "pending-source", [
+			message("m1", null, assistant([toolCall("toolu_pending")])),
+			message("u2", "m1", user("resume here")),
+		]);
+
+		const cut = await fork(source, "cut", { throughEntryId: "u2", repairInterruptedTail: true });
+		expect((await loadHistory(cut.file)).map(entry => entry.id)).toEqual(["m1", "u2"]);
+		expect(collectPendingToolCalls(cut.manager.getBranch()).map(call => call.toolCallId)).toEqual(["toolu_pending"]);
+
+		// A whole-session fork still repairs the live parent's unanswered call.
+		const whole = await fork(source, "whole", { repairInterruptedTail: true });
+		expect(await loadHistory(whole.file)).toHaveLength(3);
+		expect(collectPendingToolCalls(whole.manager.getBranch())).toEqual([]);
+
+		await Promise.all([cut.manager.close(), whole.manager.close()]);
+	});
+
+	it("accepts user-initiated custom prompts as fork cuts and refuses agent-attributed ones", async () => {
+		using tempDir = TempDir.createSync("@omp-session-fork-through-custom-");
+		const source = await writeSource(tempDir.path(), "through-custom", [
+			message("u1", null, user("start")),
+			message("s1", "u1", {
+				role: "custom",
+				customType: SKILL_PROMPT_MESSAGE_TYPE,
+				content: "/skill:review",
+				display: true,
+				attribution: "user",
+				timestamp: 4,
+			}),
+			message("s2", "s1", {
+				role: "custom",
+				customType: SKILL_PROMPT_MESSAGE_TYPE,
+				content: "/skill:review",
+				display: true,
+				attribution: "agent",
+				timestamp: 4,
+			}),
+			{
+				type: "custom_message",
+				id: "c1",
+				parentId: "s2",
+				timestamp,
+				customType: SKILL_PROMPT_MESSAGE_TYPE,
+				content: "/skill:audit",
+				display: true,
+				attribution: "user",
+			},
+			{
+				type: "custom_message",
+				id: "c2",
+				parentId: "c1",
+				timestamp,
+				customType: SKILL_PROMPT_MESSAGE_TYPE,
+				content: "/skill:audit",
+				display: true,
+				attribution: "agent",
+			},
+			message("u2", "c2", user("next")),
+		]);
+
+		const fromSkill = await fork(source, "from-skill", { throughEntryId: "s1" });
+		expect((await loadHistory(fromSkill.file)).map(entry => entry.id)).toEqual(["u1", "s1"]);
+		const fromCustomMessage = await fork(source, "from-custom-message", { throughEntryId: "c1" });
+		expect((await loadHistory(fromCustomMessage.file)).map(entry => entry.id)).toEqual(["u1", "s1", "s2", "c1"]);
+
+		for (const [dir, entryId] of [
+			["agent-skill", "s2"],
+			["agent-custom-message", "c2"],
+		] as const) {
+			const rejected = await fork(source, dir, { throughEntryId: entryId }).catch(error => error);
+			expect(rejected).toBeInstanceOf(ForkEntryTargetError);
+			expect((rejected as ForkEntryTargetError).reason).toBe("not-user-prompt");
+		}
+		await Promise.all([fromSkill.manager.close(), fromCustomMessage.manager.close()]);
 	});
 });

@@ -54,6 +54,13 @@ export const cfgTitleGenerator = register({
 	},
 });
 
+/** An operator-selected model for session names, separate from the chat and tiny roles. */
+export const cfgTitleModel = register({
+	id: "title.model",
+	type: "string",
+	default: "",
+});
+
 export const cfgTitleRefreshOnReplan = register({
 	id: "title.refreshOnReplan",
 	type: "boolean",

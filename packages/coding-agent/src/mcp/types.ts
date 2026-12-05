@@ -194,6 +194,7 @@ export interface MCPClientCapabilities {
 	/** Elicitation modes the client can show the user; see {@link MCPElicitHandler}. */
 	elicitation?: { form?: Record<string, never>; url?: Record<string, never> };
 	experimental?: Record<string, unknown>;
+	extensions?: Record<string, unknown>;
 }
 
 /** MCP server capabilities */
@@ -203,6 +204,7 @@ export interface MCPServerCapabilities {
 	prompts?: { listChanged?: boolean };
 	logging?: Record<string, never>;
 	experimental?: Record<string, unknown>;
+	extensions?: Record<string, unknown>;
 }
 
 /** Initialize request params */
@@ -296,6 +298,8 @@ export interface MCPRequestOptions {
 	 * `notifications/progress` while pending; each one restarts a default tool-call deadline (never a configured one).
 	 */
 	onProgress?: (progress: MCPProgress) => void;
+	/** Correlated notifications for an `events/stream` request over the host link. */
+	onStreamNotification?: (method: string, params: Record<string, unknown>) => void;
 	/**
 	 * Receives the JSON-RPC id the transport allocated, before the request is
 	 * written. A `subscriptions/listen` caller needs it: the stream's

@@ -15,6 +15,15 @@ import type { MCPClientCapabilities, MCPImplementation, MCPServerCapabilities } 
 /** Protocol revision sent on every request. */
 export const MCP_PROTOCOL_VERSION = "2026-07-28";
 
+export const MCP_EVENTS_EXTENSION = "io.modelcontextprotocol/events";
+export const MCP_EVENTS_LIST = "events/list";
+export const MCP_EVENTS_STREAM = "events/stream";
+export const MCP_EVENT_ACTIVE = "notifications/events/active";
+
+export function isMcpEventStreamNotification(method: string): boolean {
+	return method.startsWith("notifications/events/") && method !== "notifications/events/list_changed";
+}
+
 /**
  * Newest handshake-era revision. Only the host's legacy adapter negotiates it,
  * with servers that still require `initialize`.

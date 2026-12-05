@@ -480,8 +480,8 @@ class DaemonConnection implements DaemonClient {
 				this.#updateRef();
 				clearTimeout(timer);
 				reject(abortError(operation.op));
-				// Stop the daemon working on it; only `wait` and follow-`logs` are cancellable server-side.
-				if ((operation.op === "wait" || operation.op === "logs") && !conn.closed) {
+				// Only observations that can outlive this client request need a server-side cancellation.
+				if ((operation.op === "wait" || operation.op === "logs" || operation.op === "pty-screen") && !conn.closed) {
 					conn.send(JSON.stringify({ id: crypto.randomUUID(), op: "cancel", requestId: id }));
 				}
 			};

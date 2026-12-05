@@ -15,6 +15,7 @@ import {
 	getLogPath,
 	getProjectDir,
 	normalizePathForComparison,
+	resolveEquivalentPath,
 	setLogicalProjectDir,
 	setProjectDir,
 	VERSION,
@@ -118,6 +119,7 @@ import {
 } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
 import { describePendingToolCalls, recordSessionActivation } from "./session/exit-diagnostics";
+import { AutomationStore } from "./session/automation-store";
 import { SessionModelRestoreError } from "./session/model-restore-error";
 import { resolvePrewalkTarget } from "./session/prewalk-target";
 import type * as ForeignSessionImport from "./session/foreign-session-import";
@@ -1270,6 +1272,8 @@ export async function createSessionManager(
 	options: {
 		nativeFlagOwnership?: "preliminary" | "resolved";
 		onSessionContinuation?: (continuation: SessionContinuation) => void;
+		/** Desktop fork picker: fork through this persisted user prompt instead of the whole transcript. */
+		forkThroughEntryId?: string;
 	} = {},
 ): Promise<SessionManager | undefined> {
 	const { sessionDir } = parsed;
@@ -1282,6 +1286,7 @@ export async function createSessionManager(
 		try {
 			return await SessionManager.forkFrom(match?.session.path ?? forkSource, cwd, sessionDir, undefined, {
 				repairInterruptedTail: true,
+				throughEntryId: options.forkThroughEntryId,
 			});
 		} catch (err) {
 			if (!(err instanceof ForkSourceNotFoundError)) throw err;
@@ -1303,9 +1308,18 @@ export async function createSessionManager(
 			if (continuation) options.onSessionContinuation?.(continuation);
 			let manager: SessionManager;
 			try {
-				manager = await SessionManager.open(continuation?.session.path ?? sessionArg, sessionDir, undefined, {
-					throwIfMissing: true,
-				});
+				const file = continuation?.session.path ?? sessionArg;
+				if (parsed.mode === "desktop") {
+					using automations = AutomationStore.openExisting();
+					const absolute = resolveEquivalentPath(file);
+					if (automations?.hasScheduledFile(absolute)) {
+						const leased = await SessionManager.tryOpenForWrite(absolute, { sessionDir });
+						if (!leased)
+							throw new SessionResolutionError("This chat is in use. Open it after the current turn finishes.");
+						return await forkIfMovedAway(leased, sessionDir);
+					}
+				}
+				manager = await SessionManager.open(file, sessionDir, undefined, { throwIfMissing: true });
 			} catch (err) {
 				if (isEnoent(err) || isEnotdir(err)) throw sessionNotFound(sessionArg);
 				throw err;
@@ -1688,6 +1702,10 @@ export interface RunRootCommandDependencies {
 	createForeignSessionStore?: (source: ForeignSessionSource) => ForeignSessionStore;
 	settings?: Settings;
 	forceSetupWizard?: boolean;
+	/** Defined for tabs opened inside a desktop window; New bypasses auto-resume. */
+	desktopFreshSession?: boolean;
+	/** Desktop fork picker: fork through this persisted user-prompt entry instead of the whole transcript. */
+	desktopForkThroughEntryId?: string;
 }
 
 /**
@@ -1741,7 +1759,7 @@ export async function runRootCommand(
 		}
 		// A pending invalid `--mode` leaves `mode` unset: the post-extension recheck reports it first.
 		if (parsedArgs.invalidFlagValues.length === 0) rejectNoUiWithoutRpc(parsedArgs);
-		if (!parsedArgs.help && !isBunTestRuntime()) {
+		if (!parsedArgs.help && !isBunTestRuntime() && deps.desktopFreshSession === undefined) {
 			syncRelayInstallsOnStartup();
 			// Sessions answer `omp debug <action> <pid>`; one-shot subcommands never advertise it.
 			registerDebugSignal();
@@ -1988,18 +2006,21 @@ export async function runRootCommand(
 		let sessionManager = await exitOnSessionResolutionError(() =>
 			foreignSource
 				? importForeignSession(foreignSource)
-				: logger.time(
-						"createSessionManager",
-						createSessionManager,
-						parsedArgs,
-						cwd,
-						settingsInstance,
-						isProtocolMode || isDesktop ? keepSessionInPlace : promptMoveSession,
-						{
-							nativeFlagOwnership: "preliminary",
-							onSessionContinuation: continuation => resumedContinuations.push(continuation),
-						},
-					),
+				: isDesktop && deps.desktopFreshSession && !parsedArgs.noSession
+					? SessionManager.create(cwd, parsedArgs.sessionDir)
+					: logger.time(
+							"createSessionManager",
+							createSessionManager,
+							parsedArgs,
+							cwd,
+							settingsInstance,
+							isProtocolMode || isDesktop ? keepSessionInPlace : promptMoveSession,
+							{
+								nativeFlagOwnership: "preliminary",
+								onSessionContinuation: continuation => resumedContinuations.push(continuation),
+								forkThroughEntryId: deps.desktopForkThroughEntryId,
+							},
+						),
 		);
 		const autoResumed = !explicitSessionSelection && parsedArgs.continue === true;
 		const desktopNotices: string[] = [];
@@ -2267,7 +2288,10 @@ export async function runRootCommand(
 				extensionsResult.runtime.flagValues.set(name, value);
 			},
 		};
-		const initialArgs = applyExtensionFlags(extensionFlagSink, rawArgs) ?? parsedArgs;
+		const initialArgs =
+			isDesktop && rawArgs.length === 0
+				? parsedArgs
+				: (applyExtensionFlags(extensionFlagSink, rawArgs) ?? parsedArgs);
 		normalizeContinueSessionArgs(initialArgs, rawArgs);
 		await exitOnSessionResolutionError(() => validateSessionPersistenceArgs(initialArgs));
 		if (parsedArgs.trustedExtensions?.length) assertTrustedExtensionsLoaded(extensionsResult.errors);
@@ -2592,7 +2616,7 @@ export async function runRootCommand(
 			await runDesktopMode({
 				session,
 				setToolUIContext,
-				parsedArgs: initialArgs,
+				parsedArgs: { ...initialArgs, sessionDir: parsedArgs.sessionDir },
 				settings: settingsInstance,
 				modelRegistry,
 				initialMessage,

@@ -612,6 +612,7 @@ export class ModelRegistry {
 	#commandConfigsByProvider: Map<string, Set<string>> = new Map();
 	#keylessProviders: Set<string> = new Set();
 	#discoverableProviders: DiscoveryProviderConfig[] = [];
+	#configuredProviderIds = new Set<string>();
 	/**
 	 * Local providers registered without a models.yml entry (ollama, llama.cpp,
 	 * lm-studio, apple). Their models sort after every other provider's, so a
@@ -1830,6 +1831,7 @@ export class ModelRegistry {
 		this.#keylessProviders = keylessProviders;
 		this.#discoverableProviders = discoverableProviders;
 		this.#customModelOverlays = customModels;
+		this.#configuredProviderIds = configuredProviders;
 		this.#providerOverrides = this.#internProviderOverrides(overrides);
 		this.#modelOverrides = modelOverrides;
 
@@ -5022,6 +5024,15 @@ export class ModelRegistry {
 		return isCommandConfigValue(keyConfig);
 	}
 
+	/** All catalog and configured provider IDs, without composing their model rows or resolving auth. */
+	listProviderIds(): string[] {
+		const ids = new Set(this.#knownStaticProviders());
+		for (const id of this.#configuredProviderIds) ids.add(id);
+		for (const { provider } of this.#discoverableProviders) ids.add(provider);
+		for (const id of this.#runtimeModelManagers.keys()) ids.add(id);
+		return [...ids];
+	}
+
 	getDiscoverableProviders(): string[] {
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
 		return this.#discoverableProviders
@@ -5989,11 +6000,17 @@ export interface ProviderConfigInput {
 	webSearch?(params: SearchParams): Promise<SearchResponse>;
 	/** Rule directives for every model of this provider, as a KDL `provider` block sets them (`{ "requires-native-tools": true }`). */
 	rules?: Readonly<Record<string, unknown>>;
+	/** OAuth provider for sign-in. */
 	oauth?: {
+		/** Display name in the sign-in picker. */
 		name: string;
+		/** Target provider for an alternate sign-in method. Defaults to this provider. */
+		storeCredentialsAs?: string;
+		/** Return credentials or a plain API key to persist. */
 		login(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials | string>;
 		refreshToken?(credentials: OAuthCredentials): Promise<OAuthCredentials>;
 		getApiKey?(credentials: OAuthCredentials): string;
+		/** Rewrite models for credential-aware routing. */
 		modifyModels?(models: Model<Api>[], credentials: OAuthCredentials): Model<Api>[];
 	};
 	/**

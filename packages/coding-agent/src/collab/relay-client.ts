@@ -239,10 +239,10 @@ export class CollabSocket {
 	 *
 	 * @returns whether the newest frame was admitted.
 	 */
-	sendLatest(key: string, frame: CollabFrame | EncodedFrame): boolean {
+	sendLatest(key: string, frame: CollabFrame | EncodedFrame, targetPeer = 0): boolean {
 		const head = this.#pendingSends[0];
 		this.#discardWhere(pending => pending !== head && pending.key === key);
-		return this.#sendOne(frame, 0, key);
+		return this.#sendOne(frame, targetPeer, key);
 	}
 
 	#sendOne(frame: CollabFrame | EncodedFrame, targetPeer: number, key?: string, advisory = false): boolean {
@@ -297,9 +297,9 @@ export class CollabSocket {
 		});
 	}
 
-	/** Broadcast carrying no replica state; dropped rather than shedding a peer or ending the room. */
-	broadcastAdvisory(frame: CollabFrame | EncodedFrame): boolean {
-		return this.#sendOne(frame, 0, undefined, true);
+	/** Advisory carrying no replica state; dropped rather than shedding a peer or ending the room. */
+	broadcastAdvisory(frame: CollabFrame | EncodedFrame, targetPeer = 0): boolean {
+		return this.#sendOne(frame, targetPeer, undefined, true);
 	}
 
 	/**

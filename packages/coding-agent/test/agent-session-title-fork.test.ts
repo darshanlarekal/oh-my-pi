@@ -109,6 +109,28 @@ describe("AgentSession auto-titling", () => {
 		expect(target.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
 	});
 
+	it("uses the profile title model for automatic names and regeneration without switching the chat", async () => {
+		const titleModel = "claude-haiku-4-5";
+		const { target, side } = createSession({
+			settings: { "title.model": `anthropic/${titleModel}`, "title.icons": "boring" },
+		});
+		const chatModel = target.model?.id;
+		const complete = vi
+			.spyOn(ai, "completeSimple")
+			.mockImplementation(async model =>
+				assistantMessage(
+					model.id === titleModel ? "<title>Stabilize park tests</title>" : "<title>Wrong model</title>",
+				),
+			);
+
+		await promptTitled(target);
+		expect(target.sessionName).toBe("Stabilize park tests");
+		expect(await target.renameTitle()).toBe("Stabilize park tests");
+		expect(target.model?.id).toBe(chatModel);
+		expect(side.calls).toHaveLength(0);
+		complete.mockRestore();
+	});
+
 	// Each title-model request named by its input: titling the first message, then carding a plain title.
 	// Code validation itself is unit-tested in title-card.test.ts.
 	it.each<[string, MockResponse, string[]]>([

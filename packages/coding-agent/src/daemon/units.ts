@@ -12,7 +12,7 @@ import * as path from "node:path";
 import { killProcessFamily, Process, type PtyRunResult, PtySession, processOutputFiles } from "@oh-my-pi/pi-natives";
 import { truncateHead, truncateHeadBytes, truncateTail, truncateTailBytes } from "../tools/streaming-output";
 import type { DaemonReadySpec } from "./daemon-types";
-import { errorMessage, isEnoent, logger, withTimeout } from "@oh-my-pi/pi-utils";
+import { errorMessage, isEnoent, logger, sanitizeText, withTimeout } from "@oh-my-pi/pi-utils";
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { compileNotifyPattern, type NotifyBatch, OutputNotifier } from "../async/notify";
 import { hostHasInheritableConsole } from "../eval/py/spawn-options";
@@ -34,6 +34,7 @@ import {
 	type DaemonResults,
 	type DaemonSignal,
 	type OpenRequest,
+	DESKTOP_PTY_CAP,
 	type OpenResult,
 	type ProcSpec,
 	scopeKey,
@@ -42,6 +43,7 @@ import {
 	type UnitScope,
 	type UnitSnapshot,
 } from "./protocol";
+import { type PtyGrid, PtyScreen, ptyGrid } from "./pty-screen";
 import type { DaemonStore, StoredChildFds, StoredCompletionState, StoredUnit } from "./store";
 
 const MAX_LOG_BYTES = 25 * 1024 * 1024;
@@ -278,6 +280,7 @@ class UnitLog {
 	#released = false;
 	/** In-memory replay of this log's tail, made by the first {@link tail} read. */
 	#view: LogView | undefined;
+	#screen: PtyScreen | undefined;
 
 	private constructor(dir: string, handle: fsp.FileHandle, currentBytes: number) {
 		this.#dir = dir;
@@ -322,6 +325,7 @@ class UnitLog {
 	append(text: string): void {
 		if (text.length === 0 || this.#closed) return;
 		this.#view?.append(text);
+		this.#screen?.write(text);
 		const data = Buffer.from(text, "utf8");
 		if (this.#released) {
 			this.#writeSync(data);
@@ -388,6 +392,18 @@ class UnitLog {
 	/** Resolves once every queued append is on disk. */
 	flush(): Promise<void> {
 		return this.#queue;
+	}
+
+	/** Attach a screen to this log before yielding so bytes after its seed are never lost. */
+	async screen(grid: PtyGrid, fresh = false): Promise<PtyScreen> {
+		const screen = (this.#screen ??= new PtyScreen(grid, fresh ? undefined : this.read(false)));
+		try {
+			await screen.ready;
+			return screen;
+		} catch (error) {
+			if (this.#screen === screen) this.#screen = undefined;
+			throw error;
+		}
 	}
 
 	/**
@@ -527,7 +543,7 @@ export class UnitTable {
 
 	/** Module kind -> protocol version, for the welcome. */
 	caps(): Record<string, number> {
-		const caps: Record<string, number> = {};
+		const caps: Record<string, number> = { [DESKTOP_PTY_CAP]: 1 };
 		for (const [kind, module] of this.#modules) caps[kind] = module.version;
 		return caps;
 	}
@@ -616,7 +632,7 @@ export class UnitTable {
 		const entry = this.#resolve(operation.unit);
 		await this.#refreshDetached(entry);
 		this.#assertNotDetached(entry);
-		return { unit: copySnapshot(entry.snapshot), proc: entry.proc };
+		return { unit: copySnapshot(entry.snapshot), proc: inspectableProc(entry.proc) };
 	}
 
 	watch(connection: UnitConnection): DaemonResults["watch"] {
@@ -792,6 +808,66 @@ export class UnitTable {
 			cursor: written,
 			unit: copySnapshot(entry.snapshot),
 		};
+	}
+
+	async ptyScreen(operation: Op<"pty-screen">, signal?: AbortSignal): Promise<DaemonResults["pty-screen"]> {
+		const entry = this.#resolve(operation.unit);
+		const grid = entry.proc?.terminal;
+		if (!grid) throw new Error("This unit is not a desktop terminal.");
+		const cursor = () => {
+			const unit = entry.snapshot;
+			const size = entry.proc!.terminal!;
+			return `${unit.generation}:${unit.outputBytes}:${unit.state}:${size.cols}:${size.rows}`;
+		};
+		if (operation.cursor === cursor()) {
+			await this.#waitFor(entry, () => cursor() !== operation.cursor, 2_000, signal);
+			signal?.throwIfAborted();
+			if (operation.cursor === cursor()) return { unit: copySnapshot(entry.snapshot), cursor: operation.cursor };
+		}
+		const log = entry.procRuntime?.log;
+		const screen = await (log
+			? log.screen(grid)
+			: new PtyScreen(grid, readLogFiles(unitLogDir(entry.snapshot.id), false)));
+		await screen.ready;
+		signal?.throwIfAborted();
+		return {
+			unit: copySnapshot(entry.snapshot),
+			cursor: cursor(),
+			screen: screen.read(!isTerminal(entry.snapshot.state)),
+		};
+	}
+
+	async ptyChange(operation: Op<"pty-change">): Promise<DaemonResults["pty-change"]> {
+		const entry = this.#resolve(operation.unit);
+		const proc = entry.proc;
+		if (!proc?.terminal) throw new Error("This unit is not a desktop terminal.");
+		switch (operation.change) {
+			case "close":
+				await this.#stopEntry(entry, 500, "terminal closed");
+				this.#removeEntry(entry);
+				break;
+			case "rename": {
+				const label = sanitizeText(operation.label).replaceAll(/\s+/g, " ").trim().slice(0, 48);
+				if (!label) throw new Error("Enter a terminal name.");
+				entry.snapshot.label = label;
+				this.#transition(entry);
+				break;
+			}
+			case "resize": {
+				const grid = ptyGrid(operation.cols, operation.rows);
+				const runtime = entry.procRuntime;
+				if (!runtime?.pty || isTerminal(entry.snapshot.state)) break;
+				const screen = await runtime.log?.screen(proc.terminal);
+				if (proc.terminal.cols === grid.cols && proc.terminal.rows === grid.rows) break;
+				if (!runtime.pty || isTerminal(entry.snapshot.state)) break;
+				runtime.pty.resize(grid.cols, grid.rows);
+				screen?.resize(grid);
+				proc.terminal = grid;
+				this.#transition(entry);
+				break;
+			}
+		}
+		return {};
 	}
 
 	async wait(operation: Op<"wait">, signal?: AbortSignal): Promise<DaemonResults["wait"]> {
@@ -1497,6 +1573,12 @@ export class UnitTable {
 		const policy: UnitPolicy = { ...defaultProcPolicy(proc, request.policy?.hold), ...request.policy };
 		if (policy.hold === "detached") policy.survive = "detached";
 		if (policy.survive === "detached" && proc.pty) throw new Error("A detached service cannot allocate a PTY");
+		if (proc.terminal) {
+			if (!proc.pty || policy.restart !== "no" || policy.survive !== "exec" || policy.hold !== "persist") {
+				throw new Error("Desktop terminals require a persistent interactive PTY.");
+			}
+			ptyGrid(proc.terminal.cols, proc.terminal.rows);
+		}
 		if (
 			proc.pty &&
 			process.platform === "win32" &&
@@ -1901,6 +1983,7 @@ export class UnitTable {
 	async #launchPty(entry: UnitEntry, launch: number): Promise<void> {
 		const runtime = entry.procRuntime!;
 		const proc = entry.proc!;
+		if (proc.terminal) await runtime.log?.screen(proc.terminal, true);
 		const session = new PtySession();
 		runtime.pty = session;
 		const started = Promise.withResolvers<number | undefined>();
@@ -1910,8 +1993,8 @@ export class UnitTable {
 				args: proc.args,
 				cwd: proc.cwd,
 				env: { TERM: "xterm-256color", ...proc.env },
-				cols: DAEMON_PTY_COLUMNS,
-				rows: DAEMON_PTY_ROWS,
+				cols: proc.terminal?.cols ?? DAEMON_PTY_COLUMNS,
+				rows: proc.terminal?.rows ?? DAEMON_PTY_ROWS,
 			},
 			this.#ptyHandlers(entry, launch, session),
 			(error, pid) => {
@@ -1923,6 +2006,7 @@ export class UnitTable {
 				started.resolve(Number.isSafeInteger(pid) && pid > 0 ? pid : undefined);
 			},
 		);
+		if (proc.terminal) proc.env = {};
 		this.#watchPtyRun(entry, launch, run);
 		void run.then(
 			() => started.resolve(undefined),
@@ -2373,6 +2457,7 @@ export class UnitTable {
 		const runtime = entry.procRuntime;
 		if (!runtime) throw new Error(`Unit ${entry.snapshot.key} cannot be restarted`);
 		if (!entry.proc) throw new Error(`Service ${entry.snapshot.key} was adopted and has no command to restart`);
+		if (entry.proc.terminal) throw new Error("Open a new terminal instead of restarting an interactive shell.");
 		await this.#stopEntry(entry, 2_000, "restarting");
 		await runtime.log?.close();
 		runtime.log =
@@ -2744,7 +2829,7 @@ export class UnitTable {
 				key: snapshot.key,
 				label: snapshot.label,
 				policy: snapshot.policy,
-				proc: entry.proc,
+				proc: inspectableProc(entry.proc),
 				snapshot: { ...snapshot, leases: 0, idleAt: undefined },
 				pid: snapshot.pids[0],
 				pidStartedAt: entry.pidStartedAt,
@@ -2759,4 +2844,8 @@ export class UnitTable {
 			logger.warn("Failed to persist daemon unit", { id: snapshot.id, error: errorMessage(error) });
 		}
 	}
+}
+
+function inspectableProc(proc: ProcSpec | undefined): ProcSpec | undefined {
+	return proc?.terminal ? { ...proc, env: {} } : proc;
 }

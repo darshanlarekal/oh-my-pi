@@ -1,7 +1,10 @@
 /**
- * Worker-side lifecycle for the desktop window. The main thread posts
- * `shutdown` after the Rune loop returns; the host settles dialogs, aborts the
- * session and releases the worker when this aborts.
+ * Worker-side lifecycle shared by the window coordinator and every tab isolate.
+ * The parent posts `shutdown` after the window closes; the coordinator stops its
+ * tabs and the tab host settles dialogs, aborts its session and releases the
+ * isolate when this aborts. Messages posted before this module loaded are
+ * replayed by `worker.ts` through the CLI host's inbox, so an early shutdown is
+ * never lost.
  */
 import { parentPort } from "node:worker_threads";
 import { logger } from "@oh-my-pi/pi-utils";

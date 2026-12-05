@@ -36,6 +36,8 @@ export interface McpPeerRequestOptions {
 	signal?: AbortSignal;
 	/** Receives the `params` of each `notifications/progress` for this request, minus the token. */
 	onProgress?: (progress: Record<string, unknown>) => void;
+	/** Notifications from the same upstream `events/stream` request, excluding its upstream request id. */
+	onStreamNotification?: (method: string, params: Record<string, unknown>) => void;
 }
 
 /** An open `subscriptions/listen` stream on a peer. */
